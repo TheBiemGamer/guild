@@ -273,11 +273,14 @@
   const disconnectSteam = () => change(() => commands.steamDisconnect())
 
   const journal = $derived(view.gameJournal)
-  /** A sign-in runs from Sign in until it ends; the code shows once the server sent it. */
+  /** A log-in runs from Log in until it ends; the code shows once the server sent it. */
   let journalWaiting = $state(false)
   let journalCode = $state<SignInCode | null>(null)
   let journalError = $state<string | null>(null)
   let journalOptions = $state(false)
+  let journalCancel = $state<HTMLButtonElement>()
+  let journalLogIn = $state<HTMLButtonElement>()
+  let journalLogOut = $state<HTMLButtonElement>()
   /** Empty for the default server, so the field shows it as its placeholder. */
   const customServer = (j: SettingsView['gameJournal']) => (j.server === j.defaultServer ? '' : j.server)
   let journalServer = $state(untrack(() => customServer(view.gameJournal)))
@@ -285,34 +288,68 @@
   const journalHost = $derived(journal.server === journal.defaultServer ? null : journal.server.replace(/^https?:\/\//, ''))
   const journalApprove = $derived(around('settings.journalApprove', 'link'))
 
-  async function journalSignIn() {
+  async function journalLogInNow() {
     journalError = null
     journalCode = null
     journalWaiting = true
+    tick().then(() => journalCancel?.focus())
+    let ok = false
     try {
-      await api.gameJournalSignIn((code) => (journalCode = code))
+      await api.gameJournalLogIn((code) => (journalCode = code))
+      ok = true
     } catch (e) {
-      // Cancel and closing Settings stop it on purpose.
-      if ((e as { code?: string })?.code !== 'gameJournalSignInStopped') journalError = api.message(e)
+      // Cancel, a tab change and closing Settings stop it on purpose.
+      if ((e as { code?: string })?.code !== 'gameJournalLogInStopped') journalError = api.message(e)
     }
     journalWaiting = false
     journalCode = null
     await onchange()
+    await tick()
+    ;(ok ? journalLogOut : journalLogIn)?.focus()
   }
 
-  const journalSignOut = () => change(() => commands.gameJournalSignOut())
+  const cancelJournal = () => commands.gameJournalLogInCancel()
 
-  function saveJournalServer() {
+  async function journalLogOutNow() {
+    journalError = null
+    busy = true
+    try {
+      await commands.gameJournalLogOut()
+    } catch (e) {
+      journalError = api.message(e)
+    }
+    busy = false
+    await onchange()
+    await tick()
+    journalLogIn?.focus()
+  }
+
+  async function dismissJournal() {
+    await commands.gameJournalDismiss()
+    await onchange()
+  }
+
+  /** A failed save keeps what the owner typed, with the reason next to the row. */
+  async function saveJournalServer() {
     const next = journalServer.trim()
     if (next === customServer(journal)) return
-    change(async () => {
-      try {
-        await commands.updateSetting('gamejournal_server', next || null)
-      } catch (e) {
-        journalServer = customServer(journal)
-        throw e
-      }
-    })
+    journalError = null
+    try {
+      await commands.updateSetting('gamejournal_server', next || null)
+    } catch (e) {
+      journalError = api.message(e)
+      return
+    }
+    await onchange()
+  }
+
+  async function openJournalPage() {
+    journalError = null
+    try {
+      await commands.gameJournalOpenPage()
+    } catch (e) {
+      journalError = api.message(e)
+    }
   }
 
   /** The Language setting: "system" follows Windows' display language. Language names stay in their own language. */
@@ -665,6 +702,8 @@
 
   /** Each section starts at its top, also when the one before was scrolled down. */
   function show(name: string) {
+    // The code panel lives on Accounts; a log-in nobody can see stops.
+    if (name !== 'accounts' && journalWaiting) cancelJournal()
     active = name
     main.scrollTop = 0
   }
@@ -683,7 +722,7 @@
   onMount(() => {
     if (view.runner) loadPrefixes()
     // The stored profile shows at once; the server's answer replaces it, or signs Guild out after a 401.
-    if (view.gameJournal.signedIn)
+    if (view.gameJournal.loggedIn)
       commands.gameJournal().then(
         (fresh) => {
           if (fresh.attention) onchange()
@@ -694,7 +733,7 @@
     const clock = setInterval(() => (now = Date.now()), 30_000)
     return () => {
       clearInterval(clock)
-      if (journalWaiting) commands.gameJournalSignInCancel()
+      if (journalWaiting) cancelJournal()
     }
   })
 </script>
@@ -1216,20 +1255,24 @@
                           <div class="r">
                             <div class="logo journal" aria-hidden="true">GJ</div>
                             <div class="what">
-                              Game Journal
                               {#if journal.account}
-                                <small class="account">
-                                  {#if journal.account.avatar}<img src={api.fileUrl(journal.account.avatar)} width="16" height="16" alt="" />{/if}
-                                  {journal.account.displayName} · @{journal.account.username}{#if journalHost}
-                                    · {journalHost}{/if}
-                                </small>
-                              {:else if journal.signedIn}<small>{t('settings.signedIn')}</small>
-                              {:else if journal.attention}<small class="problem">{t('settings.journalSignedOut')}</small>
-                              {:else}<small>{t('settings.notSignedIn')}</small>{/if}
+                                <span class="account">
+                                  {#if journal.account.avatar}<img src={api.url(journal.account.avatar)} width="18" height="18" alt="" />{/if}
+                                  {journal.account.displayName}
+                                </span>
+                                <small
+                                  >@{journal.account.username}{#if journalHost}&nbsp;· {journalHost}{/if}</small
+                                >
+                              {:else if journal.loggedIn}{t('settings.loggedIn')}
+                              {:else}
+                                {t('settings.notLoggedIn')}
+                                {#if journal.attention}<small class="problem">{t('msg.gameJournalLoggedOut')}</small>{/if}
+                              {/if}
                             </div>
-                            {#if journal.signedIn}
-                              <button class="btn danger" disabled={busy} onclick={journalSignOut}>{t('settings.signOut')}</button>
+                            {#if journal.loggedIn}
+                              <button class="btn danger" bind:this={journalLogOut} disabled={busy} onclick={journalLogOutNow}>{t('settings.logOut')}</button>
                             {:else if !journalWaiting}
+                              {#if journal.attention}<button class="btn" onclick={dismissJournal}>{t('common.dismiss')}</button>{/if}
                               <button
                                 class="btn opt"
                                 class:open={journalOptions}
@@ -1240,7 +1283,7 @@
                                 {t('settings.options')}
                                 {@render chevron()}
                               </button>
-                              <button class="btn" onclick={journalSignIn}>{t('settings.signIn')}</button>
+                              <button class="btn" bind:this={journalLogIn} onclick={journalLogInNow}>{t('common.logIn')}</button>
                             {/if}
                           </div>
                           {#if journalWaiting}
@@ -1248,20 +1291,17 @@
                               <div class="row">
                                 <div class="code-wait" role="status">
                                   {#if journalCode}
-                                    <span
-                                      >{journalApprove[0]}<button class="link" onclick={() => run(() => commands.gameJournalOpenPage(journalCode!.userCode))}
-                                        >{journalCode.page}</button
-                                      >{journalApprove[1]}</span
+                                    <span>{journalApprove[0]}<button class="link" onclick={openJournalPage}>{journalCode.page}</button>{journalApprove[1]}</span
                                     >
                                     <strong class="code">{journalCode.userCode}</strong>
                                   {:else}
                                     <span>{t('settings.journalAsking')}</span>
                                   {/if}
                                 </div>
-                                <button class="btn" onclick={() => commands.gameJournalSignInCancel()}>{t('common.cancel')}</button>
+                                <button class="btn" bind:this={journalCancel} onclick={cancelJournal}>{t('common.cancel')}</button>
                               </div>
                             </div>
-                          {:else if journalOptions && !journal.signedIn}
+                          {:else if journalOptions && !journal.loggedIn}
                             <div class="opts" id="journal-options">
                               <div class="row">
                                 <label for="journal-server">{t('settings.server')}</label>
@@ -2110,7 +2150,7 @@
     font-weight: 700;
   }
 
-  .what small.account {
+  .account {
     display: flex;
     align-items: center;
     gap: 6px;
@@ -2128,11 +2168,11 @@
     min-width: 0;
   }
 
-  /* Read and compared letter by letter with the page, so each character keeps its own width. */
+  /* Compared letter by letter with the page: the app's mono stack gives every character one width. */
   .code {
+    font-family: ui-monospace, 'Cascadia Mono', monospace;
     font-size: 20px;
     font-weight: 600;
-    font-variant-numeric: tabular-nums;
     letter-spacing: 0.08em;
   }
 

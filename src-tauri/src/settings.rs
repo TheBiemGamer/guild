@@ -40,6 +40,8 @@ pub const GAMEJOURNAL_SERVER: &str = "gamejournal_server";
 /// The signed-in Game Journal account from `GET /api/v1/me`, as JSON. Not a secret; the token is in the keyring.
 /// Internal: not in `validate`.
 pub const GAMEJOURNAL_PROFILE: &str = "gamejournal_profile";
+/// Game Journal ended the session (a 401): the Settings dot stays until a log-in or Dismiss. Internal.
+pub const GAMEJOURNAL_SIGNED_OUT: &str = "gamejournal_signed_out";
 /// The newest app version that has started here, for the "Updated to" notice. Internal: not in `validate`.
 const SEEN_VERSION: &str = "seen_version";
 
@@ -156,12 +158,12 @@ pub fn take_updated(conn: &Connection, current: &str) -> Option<String> {
     seen.map(|_| current.to_string())
 }
 
-/// The Game Journal server Guild signs in to.
-pub fn gamejournal_server(conn: &Connection) -> String {
-    db::setting(conn, GAMEJOURNAL_SERVER)
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| crate::gamejournal::client::DEFAULT_SERVER.into())
+/// The Game Journal server Guild logs in to. A stored address this build refuses (a debug build's
+/// `http://localhost` read by a release build) is the default; a database error is an error, never the default.
+pub fn gamejournal_server(conn: &Connection) -> Result<String, Msg> {
+    Ok(db::setting(conn, GAMEJOURNAL_SERVER)?
+        .and_then(|v| crate::gamejournal::client::server_origin(&v).ok())
+        .unwrap_or_else(|| crate::gamejournal::client::DEFAULT_SERVER.into()))
 }
 
 /// Whether the Background portal was last told to start Guild on login (a Flatpak only).
@@ -190,11 +192,13 @@ const SERVICE: &str = "cloud.biem.guild";
 const SECRET_USER: &str = "igdb-client-secret";
 const GRID_KEY_USER: &str = "steamgriddb";
 pub const STEAM_TOKEN_USER: &str = "steam-refresh-token";
-// Tests never touch a real sign-in.
-const GAMEJOURNAL_TOKEN_USER: &str = if cfg!(test) {
-    "gamejournal-token-test"
+// Tests never touch a real log-in, and a debug build never shares one with a release build.
+const GAMEJOURNAL_USER: &str = if cfg!(test) {
+    "gamejournal-test"
+} else if cfg!(debug_assertions) {
+    "gamejournal-debug"
 } else {
-    "gamejournal-token"
+    "gamejournal"
 };
 
 /// The IGDB Client Secret, if one is saved.
@@ -227,14 +231,19 @@ pub fn set_steam_token(value: Option<&str>) -> Result<(), Msg> {
     write(STEAM_TOKEN_USER, value)
 }
 
-/// The Game Journal session token, if Guild is signed in.
-pub fn gamejournal_token() -> Option<crate::gamejournal::client::Token> {
-    read(GAMEJOURNAL_TOKEN_USER).map(crate::gamejournal::client::Token::new)
+/// The stored Game Journal credential (`gamejournal::Credential` as JSON). Unlike the other secrets, a keyring that
+/// can't be read is an error here, not "none".
+pub fn gamejournal_credential() -> Result<Option<String>, Msg> {
+    match entry(GAMEJOURNAL_USER)?.get_password() {
+        Ok(secret) => Ok(Some(secret)),
+        Err(keyring_core::Error::NoEntry) => Ok(None),
+        Err(e) => Err(keyring_error(e.to_string())),
+    }
 }
 
-/// Saves the Game Journal token, or deletes it for `None`. Errors never include the value.
-pub fn set_gamejournal_token(value: Option<&crate::gamejournal::client::Token>) -> Result<(), Msg> {
-    write(GAMEJOURNAL_TOKEN_USER, value.map(|t| t.expose()))
+/// Saves the Game Journal credential, or deletes it for `None`. Errors never include the value.
+pub fn set_gamejournal_credential(value: Option<&str>) -> Result<(), Msg> {
+    write(GAMEJOURNAL_USER, value)
 }
 
 /// Moves the secrets saved under the name before the rename (`migrate::secrets`).
@@ -469,14 +478,15 @@ mod tests {
     #[test]
     fn gamejournal_server_is_an_origin_and_defaults() {
         let (_dir, conn) = memory();
-        assert_eq!(gamejournal_server(&conn), "https://journal.biem.cloud");
+        let server = |conn: &Connection| gamejournal_server(conn).unwrap();
+        assert_eq!(server(&conn), "https://journal.biem.cloud");
         update(
             &conn,
             GAMEJOURNAL_SERVER,
             Some(" https://Journal.Example.org/ "),
         )
         .unwrap();
-        assert_eq!(gamejournal_server(&conn), "https://journal.example.org");
+        assert_eq!(server(&conn), "https://journal.example.org");
         assert!(
             update(
                 &conn,
@@ -485,7 +495,7 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(gamejournal_server(&conn), "https://journal.example.org");
+        assert_eq!(server(&conn), "https://journal.example.org");
         // The default is stored as no setting.
         update(
             &conn,
@@ -494,7 +504,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(db::setting(&conn, GAMEJOURNAL_SERVER).unwrap(), None);
+        // An address this build refuses, stored by another build, reads as the default.
+        db::set_setting(&conn, GAMEJOURNAL_SERVER, Some("ftp://journal.example.org")).unwrap();
+        assert_eq!(server(&conn), "https://journal.biem.cloud");
         assert!(validate(GAMEJOURNAL_PROFILE, Some("{}")).is_err());
+        assert!(validate(GAMEJOURNAL_SIGNED_OUT, Some("true")).is_err());
     }
 
     #[test]

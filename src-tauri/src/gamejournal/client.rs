@@ -1,9 +1,10 @@
-//! The one HTTP client for Game Journal: `/api/v1` with the bearer token, and the device sign-in under `/api/auth`.
+//! The one HTTP client for Game Journal: `/api/v1` with the bearer token, and the device log-in under `/api/auth`.
 //! Server text never reaches the owner; errors become message codes (`ApiError`).
 
 use std::fmt;
 use std::time::Duration;
 
+use reqwest::header::{CONTENT_TYPE, HeaderMap};
 use reqwest::{Method, StatusCode, Url};
 use serde::Deserialize;
 
@@ -12,6 +13,15 @@ use crate::msg::Msg;
 pub const DEFAULT_SERVER: &str = "https://journal.biem.cloud";
 const CLIENT_ID: &str = "guild";
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+/// Where Game Journal's avatars live besides the server itself: Steam's (`avatarfull`) and Discord's.
+const AVATAR_HOSTS: &[&str] = &[
+    "avatars.steamstatic.com",
+    "avatars.akamai.steamstatic.com",
+    "avatars.cloudflare.steamstatic.com",
+    "avatars.fastly.steamstatic.com",
+    "cdn.discordapp.com",
+];
+const AVATAR_MAX_BYTES: usize = 5 << 20;
 
 /// The session token. Its `Debug` hides the value, and it has no `Display`.
 #[derive(Clone, PartialEq, Eq)]
@@ -37,7 +47,7 @@ impl fmt::Debug for Token {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiError {
     Unauthorized,
-    /// Seconds from `Retry-After`, when the server sent it.
+    /// Seconds from `Retry-After` (or Better Auth's `X-Retry-After`), when the server sent it.
     RateLimited {
         retry_after: Option<u64>,
     },
@@ -56,8 +66,11 @@ pub enum ApiError {
 impl From<ApiError> for Msg {
     fn from(e: ApiError) -> Self {
         match e {
-            ApiError::Unauthorized => msg!(gameJournalSignedOut),
-            ApiError::RateLimited { .. } => msg!(gameJournalBusy),
+            ApiError::Unauthorized => msg!(gameJournalLoggedOut),
+            ApiError::RateLimited {
+                retry_after: Some(seconds),
+            } => msg!(gameJournalBusyFor, seconds = seconds.to_string()),
+            ApiError::RateLimited { retry_after: None } => msg!(gameJournalBusy),
             ApiError::NotFound => msg!(gameJournalNotFound),
             ApiError::InvalidInput => msg!(gameJournalRefused),
             ApiError::Conflict => msg!(gameJournalConflict),
@@ -81,17 +94,24 @@ struct ErrorCode {
     code: String,
 }
 
-/// Maps an error answer by its `error.code`, else by its HTTP status.
-pub fn api_error(status: StatusCode, body: &[u8], retry_after: Option<&str>) -> ApiError {
+/// Seconds to wait from `Retry-After`, or `X-Retry-After` (Better Auth's own limiter).
+fn retry_after(headers: &HeaderMap) -> Option<u64> {
+    ["retry-after", "x-retry-after"]
+        .iter()
+        .find_map(|name| headers.get(*name)?.to_str().ok()?.trim().parse().ok())
+}
+
+/// Maps an error answer: a 401 is always `Unauthorized`; otherwise by its `error.code`, else by its HTTP status.
+pub fn api_error(status: StatusCode, body: &[u8], retry_after: Option<u64>) -> ApiError {
+    if status == StatusCode::UNAUTHORIZED {
+        return ApiError::Unauthorized;
+    }
     let code = serde_json::from_slice::<ErrorBody>(body)
         .ok()
         .map(|b| b.error.code);
-    let rate_limited = || ApiError::RateLimited {
-        retry_after: retry_after.and_then(|v| v.trim().parse().ok()),
-    };
     match code.as_deref() {
         Some("unauthorized") => ApiError::Unauthorized,
-        Some("rate_limited") => rate_limited(),
+        Some("rate_limited") => ApiError::RateLimited { retry_after },
         Some("not_found") => ApiError::NotFound,
         Some("invalid_input" | "method_not_allowed") => ApiError::InvalidInput,
         Some("conflict") => ApiError::Conflict,
@@ -99,8 +119,7 @@ pub fn api_error(status: StatusCode, body: &[u8], retry_after: Option<&str>) -> 
         Some("payload_too_large") => ApiError::PayloadTooLarge,
         Some("internal") => ApiError::Internal,
         _ => match status.as_u16() {
-            401 => ApiError::Unauthorized,
-            429 => rate_limited(),
+            429 => ApiError::RateLimited { retry_after },
             404 => ApiError::NotFound,
             400 | 405 | 422 => ApiError::InvalidInput,
             409 => ApiError::Conflict,
@@ -115,12 +134,16 @@ pub fn api_error(status: StatusCode, body: &[u8], retry_after: Option<&str>) -> 
 /// The server address as stored: an origin with no path. `https://` only, except `http://localhost` (any port) in
 /// debug builds, for a local Game Journal.
 pub fn server_origin(input: &str) -> Result<String, Msg> {
+    origin_for(input, cfg!(debug_assertions))
+}
+
+fn origin_for(input: &str, local_http: bool) -> Result<String, Msg> {
     let bad = || msg!(gameJournalBadServer);
     let url = Url::parse(input.trim()).map_err(|_| bad())?;
     let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
     let scheme_ok = match url.scheme() {
         "https" => true,
-        "http" => cfg!(debug_assertions) && local,
+        "http" => local_http && local,
         _ => false,
     };
     if !scheme_ok
@@ -145,12 +168,11 @@ pub struct Me {
     pub avatar_url: Option<String>,
 }
 
-/// `/device/code`'s answer. `Debug` hides the device code, which redeems the sign-in.
+/// `/device/code`'s answer. `Debug` hides the device code, which redeems the log-in.
 #[derive(Clone, Deserialize)]
 pub struct DeviceCode {
     pub device_code: String,
     pub user_code: String,
-    pub verification_uri_complete: String,
     pub expires_in: u64,
     pub interval: u64,
 }
@@ -183,7 +205,7 @@ pub struct Client {
 }
 
 impl Client {
-    /// `server` is a stored origin (`server_origin`).
+    /// `server` is an origin; the token is only ever sent there.
     pub fn new(server: &str, token: Option<Token>) -> Result<Self, Msg> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
@@ -206,12 +228,7 @@ impl Client {
         url
     }
 
-    /// Whether `url` is on this server, so it may be opened in the browser.
-    pub fn same_origin(&self, url: &str) -> bool {
-        Url::parse(url).is_ok_and(|u| u.origin() == self.server.origin())
-    }
-
-    /// `<server>/device?user_code=…`, the approval page.
+    /// `<server>/device?user_code=…`, the approval page Guild opens and shows.
     pub fn device_page(&self, user_code: &str) -> String {
         let mut url = self.url("/device");
         url.query_pairs_mut().append_pair("user_code", user_code);
@@ -241,13 +258,9 @@ impl Client {
         if status.is_redirection() {
             return Err(ApiError::BadAnswer);
         }
-        let retry_after = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
+        let wait = retry_after(response.headers());
         let body = response.bytes().await.unwrap_or_default();
-        Err(api_error(status, &body, retry_after.as_deref()))
+        Err(api_error(status, &body, wait))
     }
 
     pub async fn me(&self) -> Result<Me, ApiError> {
@@ -263,17 +276,34 @@ impl Client {
         self.v1(Method::DELETE, "/api/v1/session").await.map(drop)
     }
 
-    /// The avatar's bytes, fetched without the token; `None` for anything but an https URL or this server.
+    /// The avatar's bytes, fetched without the token: a PNG or JPEG of at most 5 MB, from this server or a known
+    /// avatar host over https. `None` for anything else.
     pub async fn avatar(&self, url: &str) -> Option<Vec<u8>> {
         let url = self.server.join(url).ok()?;
-        if url.scheme() != "https" && url.origin() != self.server.origin() {
+        let allowed = url.origin() == self.server.origin()
+            || (url.scheme() == "https"
+                && url.port().is_none()
+                && AVATAR_HOSTS.contains(&url.host_str()?));
+        if !allowed || !url.username().is_empty() || url.password().is_some() {
             return None;
         }
-        let response = self.http.get(url).send().await.ok()?;
-        if !response.status().is_success() {
+        let mut response = self.http.get(url).send().await.ok()?;
+        let image = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("image/png") || v.starts_with("image/jpeg"));
+        if !response.status().is_success() || !image {
             return None;
         }
-        Some(response.bytes().await.ok()?.to_vec())
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            bytes.extend_from_slice(&chunk);
+            if bytes.len() > AVATAR_MAX_BYTES {
+                return None;
+            }
+        }
+        Some(bytes)
     }
 
     pub async fn device_code(&self) -> Result<DeviceCode, ApiError> {
@@ -286,13 +316,10 @@ impl Client {
             .map_err(|_| ApiError::Unreachable)?;
         let status = response.status();
         if !status.is_success() {
-            let retry_after = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.trim().parse().ok());
             return Err(match status.as_u16() {
-                429 => ApiError::RateLimited { retry_after },
+                429 => ApiError::RateLimited {
+                    retry_after: retry_after(response.headers()),
+                },
                 500..=599 => ApiError::Internal,
                 // A 400 here is Guild's request or client id: nothing the owner can fix.
                 _ => ApiError::BadAnswer,
@@ -316,6 +343,11 @@ impl Client {
             return Poll::Failed(ApiError::Unreachable);
         };
         let status = response.status();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            return Poll::Failed(ApiError::RateLimited {
+                retry_after: retry_after(response.headers()),
+            });
+        }
         let Ok(body) = response.bytes().await else {
             return Poll::Failed(ApiError::Unreachable);
         };
@@ -330,12 +362,11 @@ pub fn token_answer(status: StatusCode, body: &[u8]) -> Poll {
         access_token: Option<String>,
         error: Option<String>,
     }
+    if status.is_server_error() {
+        return Poll::Failed(ApiError::Internal);
+    }
     let Ok(answer) = serde_json::from_slice::<Answer>(body) else {
-        return Poll::Failed(if status.is_server_error() {
-            ApiError::Internal
-        } else {
-            ApiError::BadAnswer
-        });
+        return Poll::Failed(ApiError::BadAnswer);
     };
     if status.is_success() {
         return match answer.access_token.filter(|t| !t.is_empty()) {
@@ -348,7 +379,6 @@ pub fn token_answer(status: StatusCode, body: &[u8]) -> Poll {
         Some("slow_down") => Poll::SlowDown,
         Some("access_denied") => Poll::Denied,
         Some("expired_token") => Poll::Expired,
-        _ if status.is_server_error() => Poll::Failed(ApiError::Internal),
         // `invalid_grant` (unknown or used code), `invalid_client`, `invalid_request`.
         _ => Poll::Failed(ApiError::BadAnswer),
     }
@@ -357,20 +387,19 @@ pub fn token_answer(status: StatusCode, body: &[u8]) -> Poll {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gamejournal::testing::{reply, serve};
 
     fn status(code: u16) -> StatusCode {
         StatusCode::from_u16(code).unwrap()
     }
 
-    fn body(code: &str) -> Vec<u8> {
+    fn body(code: &str) -> String {
         format!(r#"{{"error":{{"code":"{code}","message":"Server words, never shown."}}}}"#)
-            .into_bytes()
     }
 
     #[test]
     fn error_codes_win_over_statuses() {
         let cases = [
-            ("unauthorized", 401, ApiError::Unauthorized),
             ("not_found", 404, ApiError::NotFound),
             ("invalid_input", 400, ApiError::InvalidInput),
             ("method_not_allowed", 405, ApiError::InvalidInput),
@@ -378,14 +407,23 @@ mod tests {
             ("cursor_expired", 410, ApiError::CursorExpired),
             ("payload_too_large", 413, ApiError::PayloadTooLarge),
             ("internal", 500, ApiError::Internal),
+            ("unauthorized", 403, ApiError::Unauthorized),
         ];
         for (code, http, want) in cases {
-            assert_eq!(api_error(status(http), &body(code), None), want, "{code}");
+            assert_eq!(
+                api_error(status(http), body(code).as_bytes(), None),
+                want,
+                "{code}"
+            );
             // The code decides even under an unexpected status.
-            assert_eq!(api_error(status(418), &body(code), None), want, "{code}");
+            assert_eq!(
+                api_error(status(418), body(code).as_bytes(), None),
+                want,
+                "{code}"
+            );
         }
         assert_eq!(
-            api_error(status(429), &body("rate_limited"), Some(" 42 ")),
+            api_error(status(429), body("rate_limited").as_bytes(), Some(42)),
             ApiError::RateLimited {
                 retry_after: Some(42)
             }
@@ -393,35 +431,49 @@ mod tests {
     }
 
     #[test]
+    fn a_401_is_unauthorized_whatever_the_body_says() {
+        assert_eq!(
+            api_error(status(401), body("conflict").as_bytes(), None),
+            ApiError::Unauthorized
+        );
+        assert_eq!(
+            api_error(status(401), b"<html>proxy</html>", None),
+            ApiError::Unauthorized
+        );
+    }
+
+    #[test]
     fn statuses_decide_without_a_code() {
         let cases = [
-            (401, ApiError::Unauthorized),
             (404, ApiError::NotFound),
             (409, ApiError::Conflict),
             (410, ApiError::CursorExpired),
             (413, ApiError::PayloadTooLarge),
             (502, ApiError::Internal),
             (418, ApiError::BadAnswer),
+            (429, ApiError::RateLimited { retry_after: None }),
         ];
         for (http, want) in cases {
             assert_eq!(api_error(status(http), b"<html>proxy</html>", None), want);
         }
-        assert_eq!(
-            api_error(status(429), b"", Some("soon")),
-            ApiError::RateLimited { retry_after: None }
-        );
     }
 
     #[test]
     fn errors_become_message_codes_without_server_text() {
-        let msg = Msg::from(api_error(status(409), &body("conflict"), None));
+        let msg = Msg::from(api_error(status(409), body("conflict").as_bytes(), None));
         assert_eq!(msg, msg!(gameJournalConflict));
         assert!(msg.params.is_empty());
         assert_eq!(
             Msg::from(ApiError::Unauthorized),
-            msg!(gameJournalSignedOut)
+            msg!(gameJournalLoggedOut)
         );
         assert_eq!(Msg::from(ApiError::Unreachable), msg!(cantReachGameJournal));
+        assert_eq!(
+            Msg::from(ApiError::RateLimited {
+                retry_after: Some(30)
+            }),
+            msg!(gameJournalBusyFor, seconds = "30")
+        );
     }
 
     #[test]
@@ -449,6 +501,10 @@ mod tests {
             Poll::Failed(ApiError::Internal)
         );
         assert_eq!(
+            token_answer(status(500), &err("server_error")),
+            Poll::Failed(ApiError::Internal)
+        );
+        assert_eq!(
             token_answer(
                 status(200),
                 br#"{"access_token":"abc","token_type":"Bearer","expires_in":2592000,"scope":""}"#
@@ -469,8 +525,6 @@ mod tests {
         let code = DeviceCode {
             device_code: "secret-device-code".into(),
             user_code: "ABCDEFGH".into(),
-            verification_uri_complete: "https://journal.biem.cloud/device?user_code=ABCDEFGH"
-                .into(),
             expires_in: 600,
             interval: 5,
         };
@@ -496,60 +550,17 @@ mod tests {
             "https://journal.biem.cloud/?x=1",
             "https://user:pw@journal.biem.cloud",
             "ftp://journal.biem.cloud",
+            "http://localhost.example.org:3100",
         ] {
             assert!(server_origin(bad).is_err(), "{bad}");
         }
-        // Only debug builds talk to a local server over http.
         assert_eq!(
-            server_origin("http://localhost:3100").is_ok(),
-            cfg!(debug_assertions)
+            origin_for("http://localhost:3100", true).unwrap(),
+            "http://localhost:3100"
         );
-    }
-
-    /// A local server answering each connection with the next canned response; returns its origin and, once done,
-    /// the requests it read (head and body).
-    fn serve(responses: Vec<String>) -> (String, std::thread::JoinHandle<Vec<String>>) {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let handle = std::thread::spawn(move || {
-            let mut seen = Vec::new();
-            for response in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut request = Vec::new();
-                let mut buf = [0; 4096];
-                // Head, then as many body bytes as Content-Length says.
-                loop {
-                    let n = stream.read(&mut buf).unwrap();
-                    request.extend_from_slice(&buf[..n]);
-                    let text = String::from_utf8_lossy(&request).to_string();
-                    if let Some(end) = text.find("\r\n\r\n") {
-                        let length = text
-                            .lines()
-                            .find_map(|l| {
-                                l.to_ascii_lowercase()
-                                    .strip_prefix("content-length:")
-                                    .map(|v| v.trim().parse::<usize>().unwrap())
-                            })
-                            .unwrap_or(0);
-                        if request.len() >= end + 4 + length {
-                            break;
-                        }
-                    }
-                }
-                seen.push(String::from_utf8_lossy(&request).to_string());
-                stream.write_all(response.as_bytes()).unwrap();
-            }
-            seen
-        });
-        (origin, handle)
-    }
-
-    fn reply(status: &str, headers: &str, body: &str) -> String {
-        format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
-            body.len()
-        )
+        // A release build never talks to an http server, even one a debug build stored.
+        assert!(origin_for("http://localhost:3100", false).is_err());
+        assert!(origin_for("http://127.0.0.1:3100", false).is_err());
     }
 
     #[test]
@@ -563,12 +574,12 @@ mod tests {
             reply(
                 "429 Too Many Requests",
                 "Retry-After: 7\r\n",
-                &String::from_utf8(body("rate_limited")).unwrap(),
+                &body("rate_limited"),
             ),
             reply(
                 "401 Unauthorized",
                 "WWW-Authenticate: Bearer\r\n",
-                &String::from_utf8(body("unauthorized")).unwrap(),
+                &body("unauthorized"),
             ),
             reply("204 No Content", "", ""),
         ]);
@@ -595,6 +606,20 @@ mod tests {
     }
 
     #[test]
+    fn redirects_are_not_followed() {
+        // Only one answer: a followed redirect would hang on the second connection.
+        let (origin, server) = serve(vec![reply(
+            "302 Found",
+            "Location: https://elsewhere.example/api/v1/me\r\n",
+            "",
+        )]);
+        let client = Client::new(&origin, Some(Token::new("tok".into()))).unwrap();
+        let answer = tauri::async_runtime::block_on(client.me());
+        assert_eq!(answer, Err(ApiError::BadAnswer));
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
     fn device_flow_requests_follow_the_plugin() {
         let (origin, server) = serve(vec![
             reply(
@@ -608,6 +633,11 @@ mod tests {
                 r#"{"error":"authorization_pending","error_description":"Authorization pending"}"#,
             ),
             reply(
+                "429 Too Many Requests",
+                "X-Retry-After: 12\r\n",
+                r#"{"message":"Too many requests. Please try again later."}"#,
+            ),
+            reply(
                 "200 OK",
                 "",
                 r#"{"access_token":"tok-9","token_type":"Bearer","expires_in":2592000,"scope":""}"#,
@@ -618,6 +648,13 @@ mod tests {
             let code = client.device_code().await.unwrap();
             assert_eq!((code.user_code.as_str(), code.interval), ("ABCDEFGH", 5));
             assert_eq!(client.device_token(&code.device_code).await, Poll::Pending);
+            // Better Auth's limiter, not the plugin's `slow_down`.
+            assert_eq!(
+                client.device_token(&code.device_code).await,
+                Poll::Failed(ApiError::RateLimited {
+                    retry_after: Some(12)
+                })
+            );
             assert_eq!(
                 client.device_token(&code.device_code).await,
                 Poll::Approved(Token::new("tok-9".into()))
@@ -640,13 +677,45 @@ mod tests {
     }
 
     #[test]
+    fn avatars_come_only_from_known_places() {
+        let client = Client::new(DEFAULT_SERVER, None).unwrap();
+        tauri::async_runtime::block_on(async {
+            for url in [
+                "https://evil.example/a.png",
+                "http://avatars.steamstatic.com/a.jpg",
+                "https://user:pw@cdn.discordapp.com/a.png",
+                "https://avatars.steamstatic.com:8443/a.jpg",
+            ] {
+                assert_eq!(client.avatar(url).await, None, "{url}");
+            }
+        });
+        let png = |len: usize| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{}",
+                "x".repeat(len)
+            )
+        };
+        let (origin, server) = serve(vec![
+            png(10),
+            reply("200 OK", "", "{}"),
+            png(AVATAR_MAX_BYTES + 1),
+        ]);
+        let client = Client::new(&origin, None).unwrap();
+        tauri::async_runtime::block_on(async {
+            assert_eq!(
+                client.avatar("/avatar.png").await.map(|b| b.len()),
+                Some(10)
+            );
+            // Not an image.
+            assert_eq!(client.avatar("/avatar.png").await, None);
+            assert_eq!(client.avatar("/avatar.png").await, None);
+        });
+        server.join().unwrap();
+    }
+
+    #[test]
     fn an_unreachable_server_is_its_own_error() {
-        // Bound then dropped, so nothing listens there.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = crate::gamejournal::testing::closed_port();
         let client = Client::new(&format!("http://127.0.0.1:{port}"), None).unwrap();
         let answer = tauri::async_runtime::block_on(client.me());
         assert_eq!(answer, Err(ApiError::Unreachable));
@@ -665,7 +734,6 @@ mod tests {
                 crate::gamejournal::auth::format_user_code(&code.user_code)
             );
             assert_eq!((code.interval, code.expires_in), (5, 600));
-            assert!(code.verification_uri_complete.contains(&code.user_code));
             assert_eq!(client.device_token(&code.device_code).await, Poll::Pending);
             // Sooner than `interval` after the last poll.
             assert_eq!(client.device_token(&code.device_code).await, Poll::SlowDown);
@@ -686,8 +754,5 @@ mod tests {
             "https://journal.biem.cloud/device?user_code=ABCDEFGH"
         );
         assert_eq!(client.device_page_label(), "journal.biem.cloud/device");
-        assert!(client.same_origin("https://journal.biem.cloud/device?user_code=X"));
-        assert!(!client.same_origin("https://evil.example/device"));
-        assert!(!client.same_origin("http://journal.biem.cloud/device"));
     }
 }

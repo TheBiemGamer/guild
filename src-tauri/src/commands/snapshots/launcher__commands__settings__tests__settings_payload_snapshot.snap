@@ -42,7 +42,7 @@ expression: view
   "gameJournal": {
     "server": "https://journal.biem.cloud",
     "defaultServer": "https://journal.biem.cloud",
-    "signedIn": true,
+    "loggedIn": true,
     "account": {
       "username": "test-user",
       "displayName": "Test",

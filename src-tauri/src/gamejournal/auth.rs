@@ -1,4 +1,4 @@
-//! The device sign-in's polling (RFC 8628 as Better Auth's device-authorization plugin answers it).
+//! The device log-in's polling (RFC 8628 as Better Auth's device-authorization plugin answers it).
 
 use std::future::Future;
 use std::time::Duration;
@@ -15,11 +15,13 @@ pub fn format_user_code(code: &str) -> String {
     }
 }
 
-/// Polls every `interval` seconds until the owner approves or denies, the code expires, or `wait` says the
-/// sign-in was stopped (it returns false). `slow_down` adds 5 s; a network blip or 429 keeps polling until expiry.
+/// Polls every `interval` seconds until the owner approves or denies, the code expires `expires_in` after
+/// `elapsed` started counting, or `wait` says the log-in was stopped (it returns false). `slow_down` adds 5 s; a
+/// network blip or a 5xx keeps polling; a 429 waits its `Retry-After` once. No pause runs past the expiry.
 pub async fn poll_until_done<P, PF, W, WF>(
     interval: u64,
     expires_in: u64,
+    elapsed: impl Fn() -> Duration,
     mut poll: P,
     mut wait: W,
 ) -> Result<Token, Msg>
@@ -31,23 +33,28 @@ where
 {
     let mut every = Duration::from_secs(interval.max(1));
     let expires = Duration::from_secs(expires_in);
-    let mut waited = Duration::ZERO;
+    let mut next = every;
     loop {
-        if waited >= expires {
+        let left = expires.saturating_sub(elapsed());
+        if left.is_zero() {
             return Err(msg!(gameJournalCodeExpired));
         }
-        if !wait(every).await {
-            return Err(msg!(gameJournalSignInStopped));
+        if !wait(next.min(left)).await {
+            return Err(msg!(gameJournalLogInStopped));
         }
-        waited += every;
+        if elapsed() >= expires {
+            return Err(msg!(gameJournalCodeExpired));
+        }
+        next = every;
         match poll().await {
             Poll::Approved(token) => return Ok(token),
-            Poll::Pending | Poll::Failed(ApiError::Unreachable) => {}
-            Poll::SlowDown => every += Duration::from_secs(5),
+            Poll::Pending | Poll::Failed(ApiError::Unreachable | ApiError::Internal) => {}
+            Poll::SlowDown => {
+                every += Duration::from_secs(5);
+                next = every;
+            }
             Poll::Failed(ApiError::RateLimited { retry_after }) => {
-                if let Some(secs) = retry_after {
-                    every = every.max(Duration::from_secs(secs));
-                }
+                next = every.max(Duration::from_secs(retry_after.unwrap_or(0)));
             }
             Poll::Denied => return Err(msg!(gameJournalDenied)),
             Poll::Expired => return Err(msg!(gameJournalCodeExpired)),
@@ -59,22 +66,31 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
 
-    /// Runs the loop over scripted answers; returns its result and every pause it asked for.
-    fn run(answers: Vec<Poll>, stop_after: Option<usize>) -> (Result<Token, Msg>, Vec<u64>) {
+    /// Runs the loop over scripted answers on a fake clock where each poll takes `request` seconds; returns its
+    /// result and every pause it asked for.
+    fn run(
+        answers: Vec<Poll>,
+        stop_after: Option<usize>,
+        request: u64,
+    ) -> (Result<Token, Msg>, Vec<u64>) {
         let answers = RefCell::new(VecDeque::from(answers));
         let pauses = RefCell::new(Vec::new());
+        let clock = Cell::new(0);
         let result = tauri::async_runtime::block_on(poll_until_done(
             5,
             600,
+            || Duration::from_secs(clock.get()),
             || {
+                clock.set(clock.get() + request);
                 let next = answers.borrow_mut().pop_front().expect("polled too often");
                 async move { next }
             },
             |d| {
                 pauses.borrow_mut().push(d.as_secs());
+                clock.set(clock.get() + d.as_secs());
                 let go = stop_after.is_none_or(|n| pauses.borrow().len() <= n);
                 async move { go }
             },
@@ -88,7 +104,7 @@ mod tests {
 
     #[test]
     fn pending_then_approved() {
-        let (result, pauses) = run(vec![Poll::Pending, Poll::Pending, approved()], None);
+        let (result, pauses) = run(vec![Poll::Pending, Poll::Pending, approved()], None, 0);
         assert_eq!(result.unwrap(), Token::new("t".into()));
         assert_eq!(pauses, [5, 5, 5]);
     }
@@ -98,6 +114,7 @@ mod tests {
         let (result, pauses) = run(
             vec![Poll::SlowDown, Poll::Pending, Poll::SlowDown, approved()],
             None,
+            0,
         );
         assert!(result.is_ok());
         assert_eq!(pauses, [5, 10, 10, 15]);
@@ -106,35 +123,53 @@ mod tests {
     #[test]
     fn denied_and_expired_end_with_their_own_message() {
         assert_eq!(
-            run(vec![Poll::Pending, Poll::Denied], None).0.unwrap_err(),
+            run(vec![Poll::Pending, Poll::Denied], None, 0)
+                .0
+                .unwrap_err(),
             msg!(gameJournalDenied)
         );
         assert_eq!(
-            run(vec![Poll::Expired], None).0.unwrap_err(),
+            run(vec![Poll::Expired], None, 0).0.unwrap_err(),
             msg!(gameJournalCodeExpired)
         );
     }
 
     #[test]
-    fn blips_keep_polling_and_rate_limits_wait_longer() {
+    fn blips_and_server_errors_keep_polling() {
         let (result, pauses) = run(
             vec![
                 Poll::Failed(ApiError::Unreachable),
-                Poll::Failed(ApiError::RateLimited {
-                    retry_after: Some(30),
-                }),
+                Poll::Failed(ApiError::Internal),
                 approved(),
             ],
             None,
+            0,
         );
         assert!(result.is_ok());
-        assert_eq!(pauses, [5, 5, 30]);
+        assert_eq!(pauses, [5, 5, 5]);
+    }
+
+    #[test]
+    fn a_rate_limit_waits_its_retry_after_once() {
+        let (result, pauses) = run(
+            vec![
+                Poll::Failed(ApiError::RateLimited {
+                    retry_after: Some(30),
+                }),
+                Poll::Pending,
+                approved(),
+            ],
+            None,
+            0,
+        );
+        assert!(result.is_ok());
+        assert_eq!(pauses, [5, 30, 5]);
     }
 
     #[test]
     fn other_failures_end_the_attempt() {
         assert_eq!(
-            run(vec![Poll::Failed(ApiError::BadAnswer)], None)
+            run(vec![Poll::Failed(ApiError::BadAnswer)], None, 0)
                 .0
                 .unwrap_err(),
             msg!(gameJournalBadAnswer)
@@ -143,17 +178,27 @@ mod tests {
 
     #[test]
     fn stopping_ends_without_another_poll() {
-        let (result, pauses) = run(vec![Poll::Pending], Some(1));
-        assert_eq!(result.unwrap_err(), msg!(gameJournalSignInStopped));
+        let (result, pauses) = run(vec![Poll::Pending], Some(1), 0);
+        assert_eq!(result.unwrap_err(), msg!(gameJournalLogInStopped));
         assert_eq!(pauses.len(), 2);
     }
 
     #[test]
-    fn gives_up_when_the_code_has_expired_locally() {
-        let answers = (0..120).map(|_| Poll::Pending).collect();
-        let (result, pauses) = run(answers, None);
+    fn the_deadline_counts_request_time_and_caps_every_pause() {
+        // 5 s pauses plus 7 s per request: 50 polls fill the 600 s.
+        let answers = (0..60).map(|_| Poll::Pending).collect();
+        let (result, pauses) = run(answers, None, 7);
         assert_eq!(result.unwrap_err(), msg!(gameJournalCodeExpired));
-        assert_eq!(pauses.iter().sum::<u64>(), 600);
+        assert_eq!(pauses.len(), 50);
+        // A long Retry-After is cut to what is left.
+        let (_, pauses) = run(
+            vec![Poll::Failed(ApiError::RateLimited {
+                retry_after: Some(3600),
+            })],
+            None,
+            0,
+        );
+        assert_eq!(pauses, [5, 595]);
     }
 
     #[test]

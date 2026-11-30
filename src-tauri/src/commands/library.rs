@@ -217,7 +217,7 @@ pub fn library(
         gog_attention,
         amazon: s.amazon_login,
         amazon_attention,
-        game_journal_attention: s.game_journal_attention,
+        game_journal_attention: state.game_journal.attention(),
         stores: stores_in_use(&s.games),
         counts: sidebar_counts(&s.entries, &s.games, &s.lists),
     }
@@ -309,6 +309,7 @@ pub async fn load_cache(app: AppHandle) -> Res<ViewPrefs> {
         let twin_lists = crate::gamesdb::all_cached(&conn);
         let ttb = crate::igdb::all_normally(&conn);
         let lists = cache::db::lists(&conn)?;
+        state.game_journal.load_attention(&conn);
         let mut s = state.lock();
         s.ttb = ttb;
         s.lists = lists;

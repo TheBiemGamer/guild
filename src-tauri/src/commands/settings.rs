@@ -482,8 +482,11 @@ pub async fn update_setting(app: AppHandle, name: String, value: Option<String>)
                 }
             });
         }
-        if name == settings::GAMEJOURNAL_SERVER && settings::gamejournal_token().is_some() {
-            return Err(msg!(gameJournalSignOutFirst));
+        if name == settings::GAMEJOURNAL_SERVER {
+            return app
+                .state::<AppState>()
+                .game_journal
+                .set_server(value.as_deref());
         }
         let state = app.state::<AppState>();
         let conn = cache::db::open(&state.dirs.db)?;
@@ -1114,7 +1117,7 @@ mod tests {
             game_journal: super::super::gamejournal::GameJournalView {
                 server: "https://journal.biem.cloud".into(),
                 default_server: "https://journal.biem.cloud",
-                signed_in: true,
+                logged_in: true,
                 account: Some(super::super::gamejournal::Account {
                     username: "test-user".into(),
                     display_name: "Test".into(),

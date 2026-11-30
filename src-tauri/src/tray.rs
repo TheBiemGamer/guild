@@ -104,6 +104,7 @@ pub fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
         && crate::commands::close_to_tray(window.app_handle())
     {
         api.prevent_close();
+        crate::commands::gamejournal::stop_log_in(window.app_handle());
         if let Err(e) = window.hide() {
             tracing::warn!("hide window: {e}");
         }

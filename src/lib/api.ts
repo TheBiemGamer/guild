@@ -132,15 +132,12 @@ export function installProton(kind: ProtonKind, tag: string, onPercent: (percent
   channel.onmessage = onPercent
   return commands.installProton(kind, tag, channel)
 }
-/** Signs in to Game Journal; `onCode` hears the code to show while Guild waits for the owner to approve it. */
-export function gameJournalSignIn(onCode: (code: SignInCode) => void) {
+/** Logs in to Game Journal; `onCode` hears the code to show while Guild waits for the owner to approve it. */
+export function gameJournalLogIn(onCode: (code: SignInCode) => void) {
   const channel = new Channel<SignInCode>()
   channel.onmessage = onCode
-  return commands.gameJournalSignIn(channel)
+  return commands.gameJournalLogIn(channel)
 }
-
-/** A local file (the Game Journal avatar) for an `<img>`. */
-export const fileUrl = (path: string) => convertFileSrc(path)
 
 /** The system folder picker; null when it was closed without picking. */
 export async function pickFolder(): Promise<string | null> {
@@ -187,7 +184,7 @@ export const clearCache = async () => {
 }
 
 /** Local files come back as paths; the webview loads them through the asset protocol. */
-const url = (path: string | null) => (path ? convertFileSrc(path) : null)
+export const url = (path: string | null) => (path ? convertFileSrc(path) : null)
 
 // Remounted cards (virtual scrolling) reuse the answer instead of asking again.
 // "No art" isn't kept, so a later rescan that finds art can still show it.

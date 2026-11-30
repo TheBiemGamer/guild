@@ -253,19 +253,20 @@ export const commands = {
 	steamDisconnect: () => __TAURI_INVOKE<null>("steam_disconnect"),
 	/**  The page where the owner creates the Twitch application IGDB needs. */
 	openTwitchConsole: () => __TAURI_INVOKE<null>("open_twitch_console"),
-	/**  Settings' Game Journal row, refreshed from the server when signed in. */
+	/**  Settings' Game Journal row, refreshed from the server when logged in. */
 	gameJournal: () => __TAURI_INVOKE<GameJournalView>("game_journal"),
 	/**
-	 *  Signs in with the device flow: sends the code to show through `on_code`, opens the approval page, and polls until
-	 *  the owner approves or denies it, the code expires, or `game_journal_sign_in_cancel`. A new sign-in stops the last.
+	 *  Logs in with the device flow: sends the code to show through `on_code`, opens the approval page, and waits for
+	 *  the owner. A new log-in stops the last; so do Cancel, closing Settings or the window, and quitting.
 	 */
-	gameJournalSignIn: (onCode: Channel<SignInCode>) => __TAURI_INVOKE<GameJournalView>("game_journal_sign_in", { onCode }),
-	/**  Stops the running sign-in, if any. */
-	gameJournalSignInCancel: () => __TAURI_INVOKE<void>("game_journal_sign_in_cancel"),
-	/**  Opens the server's approval page for `user_code` again. */
-	gameJournalOpenPage: (userCode: string) => __TAURI_INVOKE<null>("game_journal_open_page", { userCode }),
+	gameJournalLogIn: (onCode: Channel<SignInCode>) => __TAURI_INVOKE<GameJournalView>("game_journal_log_in", { onCode }),
+	gameJournalLogInCancel: () => __TAURI_INVOKE<void>("game_journal_log_in_cancel"),
+	/**  Opens the running log-in's approval page again. */
+	gameJournalOpenPage: () => __TAURI_INVOKE<null>("game_journal_open_page"),
 	/**  Ends the session on the server (best effort), then forgets it here. */
-	gameJournalSignOut: () => __TAURI_INVOKE<null>("game_journal_sign_out"),
+	gameJournalLogOut: () => __TAURI_INVOKE<null>("game_journal_log_out"),
+	/**  Takes the dot down without logging in again. */
+	gameJournalDismiss: () => __TAURI_INVOKE<void>("game_journal_dismiss"),
 	/**  Opens an installed game's folder in File Explorer. */
 	openFolder: (key: string) => __TAURI_INVOKE<null>("open_folder", { key }),
 	/**  Opens one of the game page's links in the default browser. The URL is built here from the kind. */
@@ -296,7 +297,7 @@ export const commands = {
 export type Account = {
 	username: string,
 	displayName: string,
-	/**  The avatar file, for the asset protocol. */
+	/**  The avatar file, for the asset protocol; its name changes with the avatar's URL. */
 	avatar: string | null,
 };
 
@@ -474,13 +475,13 @@ export type GameInfo = {
 };
 
 export type GameJournalView = {
-	/**  The server address; `DEFAULT_SERVER` unless the owner set another. */
+	/**  The logged-in session's server, else the server address setting. */
 	server: string,
 	defaultServer: string,
-	signedIn: boolean,
+	loggedIn: boolean,
 	/**  From the last `GET /api/v1/me`; `None` until one answered. */
 	account: Account | null,
-	/**  Game Journal ended the session (a 401): the Settings dot and "Signed out of Game Journal". */
+	/**  Game Journal ended the session (a 401): the Settings dot until a log-in or Dismiss. */
 	attention: boolean,
 };
 
