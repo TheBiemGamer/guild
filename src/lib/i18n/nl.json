@@ -78,6 +78,7 @@
   "msg.gameJournalBadServer": "Vul alleen het adres van de server in, zoals https://journal.example.org.",
   "msg.gameJournalCodeExpired": "De code is verlopen. Log opnieuw in.",
   "msg.gameJournalLogInStopped": "Inloggen gestopt.",
+  "msg.gameJournalLogInAgain": "Game Journal heeft het inloggen niet bevestigd. Log opnieuw in.",
   "msg.gameJournalDenied": "Het inloggen is geweigerd in Game Journal.",
   "msg.gameJournalLogOutFirst": "Log uit voordat je de server wijzigt.",
   "msg.cantStartAmazonLogin": "Kan het inloggen bij Amazon niet starten. Probeer het opnieuw.",

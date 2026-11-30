@@ -34,19 +34,35 @@ where
     let mut every = Duration::from_secs(interval.max(1));
     let expires = Duration::from_secs(expires_in);
     let mut next = every;
+    // Whether the server ever answered, and whether the last answer went missing (a token may have been lost).
+    let mut reached = false;
+    let mut lost = false;
+    let expired = |reached: bool| {
+        if reached {
+            msg!(gameJournalCodeExpired)
+        } else {
+            msg!(cantReachGameJournal)
+        }
+    };
     loop {
         let left = expires.saturating_sub(elapsed());
         if left.is_zero() {
-            return Err(msg!(gameJournalCodeExpired));
+            return Err(expired(reached));
         }
         if !wait(next.min(left)).await {
             return Err(msg!(gameJournalLogInStopped));
         }
         if elapsed() >= expires {
-            return Err(msg!(gameJournalCodeExpired));
+            return Err(expired(reached));
         }
         next = every;
-        match poll().await {
+        let answer = poll().await;
+        let missing = matches!(
+            answer,
+            Poll::Failed(ApiError::Unreachable | ApiError::Internal)
+        );
+        reached |= !matches!(answer, Poll::Failed(ApiError::Unreachable));
+        match answer {
             Poll::Approved(token) => return Ok(token),
             Poll::Pending | Poll::Failed(ApiError::Unreachable | ApiError::Internal) => {}
             Poll::SlowDown => {
@@ -56,10 +72,15 @@ where
             Poll::Failed(ApiError::RateLimited { retry_after }) => {
                 next = every.max(Duration::from_secs(retry_after.unwrap_or(0)));
             }
+            Poll::Stopped => return Err(msg!(gameJournalLogInStopped)),
             Poll::Denied => return Err(msg!(gameJournalDenied)),
             Poll::Expired => return Err(msg!(gameJournalCodeExpired)),
+            // After a lost answer, the code was most likely redeemed by the request whose answer went missing.
+            Poll::InvalidGrant if lost => return Err(msg!(gameJournalLogInAgain)),
+            Poll::InvalidGrant => return Err(msg!(gameJournalBadAnswer)),
             Poll::Failed(e) => return Err(e.into()),
         }
+        lost = missing;
     }
 }
 
@@ -199,6 +220,35 @@ mod tests {
             0,
         );
         assert_eq!(pauses, [5, 595]);
+    }
+
+    #[test]
+    fn offline_for_the_whole_window_says_so() {
+        let answers = (0..200)
+            .map(|_| Poll::Failed(ApiError::Unreachable))
+            .collect();
+        assert_eq!(
+            run(answers, None, 0).0.unwrap_err(),
+            msg!(cantReachGameJournal)
+        );
+    }
+
+    #[test]
+    fn a_lost_answer_then_invalid_grant_asks_to_log_in_again() {
+        let (result, _) = run(
+            vec![Poll::Failed(ApiError::Unreachable), Poll::InvalidGrant],
+            None,
+            0,
+        );
+        assert_eq!(result.unwrap_err(), msg!(gameJournalLogInAgain));
+        assert_eq!(
+            run(vec![Poll::InvalidGrant], None, 0).0.unwrap_err(),
+            msg!(gameJournalBadAnswer)
+        );
+        assert_eq!(
+            run(vec![Poll::Stopped], None, 0).0.unwrap_err(),
+            msg!(gameJournalLogInStopped)
+        );
     }
 
     #[test]

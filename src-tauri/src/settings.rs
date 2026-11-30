@@ -35,13 +35,6 @@ pub const IGDB_CLIENT_ID: &str = "igdb_client_id";
 pub const LIBRARY_SORT: &str = "library_sort";
 /// Name of the signed-in Steam account. Not a secret; the refresh token is in Credential Manager.
 pub const STEAM_ACCOUNT: &str = "steam_account";
-/// Game Journal's address, an origin (`gamejournal::client::server_origin`); none is `DEFAULT_SERVER`.
-pub const GAMEJOURNAL_SERVER: &str = "gamejournal_server";
-/// The signed-in Game Journal account from `GET /api/v1/me`, as JSON. Not a secret; the token is in the keyring.
-/// Internal: not in `validate`.
-pub const GAMEJOURNAL_PROFILE: &str = "gamejournal_profile";
-/// Game Journal ended the session (a 401): the Settings dot stays until a log-in or Dismiss. Internal.
-pub const GAMEJOURNAL_SIGNED_OUT: &str = "gamejournal_signed_out";
 /// The newest app version that has started here, for the "Updated to" notice. Internal: not in `validate`.
 const SEEN_VERSION: &str = "seen_version";
 
@@ -109,9 +102,6 @@ pub fn validate(name: &str, value: Option<&str>) -> Result<(), Msg> {
             _ => Ok(()),
         },
         IGDB_CLIENT_ID | PROTON => Ok(()),
-        GAMEJOURNAL_SERVER => value.map_or(Ok(()), |v| {
-            crate::gamejournal::client::server_origin(v).map(drop)
-        }),
         LIBRARY_SORT if value.is_some_and(|v| Sort::parse(v).is_none()) => {
             Err(msg!(unknownSort, value = format!("{value:?}")))
         }
@@ -129,13 +119,6 @@ pub fn validate(name: &str, value: Option<&str>) -> Result<(), Msg> {
 pub fn update(conn: &Connection, name: &str, value: Option<&str>) -> Result<(), Msg> {
     let value = value.map(str::trim).filter(|v| !v.is_empty());
     validate(name, value)?;
-    if name == GAMEJOURNAL_SERVER {
-        let origin = value
-            .map(crate::gamejournal::client::server_origin)
-            .transpose()?;
-        let origin = origin.filter(|o| o != crate::gamejournal::client::DEFAULT_SERVER);
-        return db::set_setting(conn, name, origin.as_deref()).map_err(Msg::from);
-    }
     db::set_setting(conn, name, value).map_err(Msg::from)
 }
 
@@ -156,14 +139,6 @@ pub fn take_updated(conn: &Connection, current: &str) -> Option<String> {
         return None;
     }
     seen.map(|_| current.to_string())
-}
-
-/// The Game Journal server Guild logs in to. A stored address this build refuses (a debug build's
-/// `http://localhost` read by a release build) is the default; a database error is an error, never the default.
-pub fn gamejournal_server(conn: &Connection) -> Result<String, Msg> {
-    Ok(db::setting(conn, GAMEJOURNAL_SERVER)?
-        .and_then(|v| crate::gamejournal::client::server_origin(&v).ok())
-        .unwrap_or_else(|| crate::gamejournal::client::DEFAULT_SERVER.into()))
 }
 
 /// Whether the Background portal was last told to start Guild on login (a Flatpak only).
@@ -473,42 +448,6 @@ mod tests {
         assert_eq!(read(user), None);
         // Deleting what isn't there is fine.
         write(user, None).unwrap();
-    }
-
-    #[test]
-    fn gamejournal_server_is_an_origin_and_defaults() {
-        let (_dir, conn) = memory();
-        let server = |conn: &Connection| gamejournal_server(conn).unwrap();
-        assert_eq!(server(&conn), "https://journal.biem.cloud");
-        update(
-            &conn,
-            GAMEJOURNAL_SERVER,
-            Some(" https://Journal.Example.org/ "),
-        )
-        .unwrap();
-        assert_eq!(server(&conn), "https://journal.example.org");
-        assert!(
-            update(
-                &conn,
-                GAMEJOURNAL_SERVER,
-                Some("http://journal.example.org")
-            )
-            .is_err()
-        );
-        assert_eq!(server(&conn), "https://journal.example.org");
-        // The default is stored as no setting.
-        update(
-            &conn,
-            GAMEJOURNAL_SERVER,
-            Some("https://journal.biem.cloud"),
-        )
-        .unwrap();
-        assert_eq!(db::setting(&conn, GAMEJOURNAL_SERVER).unwrap(), None);
-        // An address this build refuses, stored by another build, reads as the default.
-        db::set_setting(&conn, GAMEJOURNAL_SERVER, Some("ftp://journal.example.org")).unwrap();
-        assert_eq!(server(&conn), "https://journal.biem.cloud");
-        assert!(validate(GAMEJOURNAL_PROFILE, Some("{}")).is_err());
-        assert!(validate(GAMEJOURNAL_SIGNED_OUT, Some("true")).is_err());
     }
 
     #[test]

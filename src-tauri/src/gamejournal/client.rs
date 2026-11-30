@@ -101,7 +101,7 @@ fn retry_after(headers: &HeaderMap) -> Option<u64> {
         .find_map(|name| headers.get(*name)?.to_str().ok()?.trim().parse().ok())
 }
 
-/// Maps an error answer: a 401 is always `Unauthorized`; otherwise by its `error.code`, else by its HTTP status.
+/// Maps an error answer: only an HTTP 401 is `Unauthorized`; otherwise by its `error.code`, else by its status.
 pub fn api_error(status: StatusCode, body: &[u8], retry_after: Option<u64>) -> ApiError {
     if status == StatusCode::UNAUTHORIZED {
         return ApiError::Unauthorized;
@@ -110,7 +110,6 @@ pub fn api_error(status: StatusCode, body: &[u8], retry_after: Option<u64>) -> A
         .ok()
         .map(|b| b.error.code);
     match code.as_deref() {
-        Some("unauthorized") => ApiError::Unauthorized,
         Some("rate_limited") => ApiError::RateLimited { retry_after },
         Some("not_found") => ApiError::NotFound,
         Some("invalid_input" | "method_not_allowed") => ApiError::InvalidInput,
@@ -192,12 +191,17 @@ impl fmt::Debug for DeviceCode {
 pub enum Poll {
     Approved(Token),
     Pending,
+    /// The code is unknown or already redeemed (`invalid_grant`).
+    InvalidGrant,
+    /// The log-in was stopped while this request was out.
+    Stopped,
     SlowDown,
     Denied,
     Expired,
     Failed(ApiError),
 }
 
+#[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
     server: Url,
@@ -205,8 +209,11 @@ pub struct Client {
 }
 
 impl Client {
-    /// `server` is an origin; the token is only ever sent there.
+    /// `server` is an origin this build accepts (`server_origin`); the token is only ever sent there.
     pub fn new(server: &str, token: Option<Token>) -> Result<Self, Msg> {
+        if server_origin(server)? != server {
+            return Err(msg!(gameJournalBadServer));
+        }
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .user_agent(concat!("Guild/", env!("CARGO_PKG_VERSION")))
@@ -220,6 +227,14 @@ impl Client {
             server,
             token,
         })
+    }
+
+    /// The same server with `token`.
+    pub fn with_token(&self, token: Token) -> Self {
+        Self {
+            token: Some(token),
+            ..self.clone()
+        }
     }
 
     fn url(&self, path: &str) -> Url {
@@ -276,17 +291,28 @@ impl Client {
         self.v1(Method::DELETE, "/api/v1/session").await.map(drop)
     }
 
-    /// The avatar's bytes, fetched without the token: a PNG or JPEG of at most 5 MB, from this server or a known
-    /// avatar host over https. `None` for anything else.
-    pub async fn avatar(&self, url: &str) -> Option<Vec<u8>> {
-        let url = self.server.join(url).ok()?;
+    /// Where to fetch an avatar: this server, or a known avatar host over https, never with credentials in it.
+    /// A Discord avatar is asked for as its still PNG, also for an animated one.
+    fn avatar_url(&self, url: &str) -> Option<Url> {
+        let mut url = self.server.join(url).ok()?;
+        if url.host_str() == Some("cdn.discordapp.com") {
+            let still = match url.path().rsplit_once('.') {
+                Some((stem, _)) => format!("{stem}.png"),
+                None => format!("{}.png", url.path()),
+            };
+            url.set_path(&still);
+            url.set_query(Some("size=128"));
+        }
         let allowed = url.origin() == self.server.origin()
             || (url.scheme() == "https"
                 && url.port().is_none()
                 && AVATAR_HOSTS.contains(&url.host_str()?));
-        if !allowed || !url.username().is_empty() || url.password().is_some() {
-            return None;
-        }
+        (allowed && url.username().is_empty() && url.password().is_none()).then_some(url)
+    }
+
+    /// The avatar's bytes, fetched without the token: a PNG or JPEG of at most 5 MB (`avatar_url`).
+    pub async fn avatar(&self, url: &str) -> Option<Vec<u8>> {
+        let url = self.avatar_url(url)?;
         let mut response = self.http.get(url).send().await.ok()?;
         let image = response
             .headers()
@@ -379,7 +405,8 @@ pub fn token_answer(status: StatusCode, body: &[u8]) -> Poll {
         Some("slow_down") => Poll::SlowDown,
         Some("access_denied") => Poll::Denied,
         Some("expired_token") => Poll::Expired,
-        // `invalid_grant` (unknown or used code), `invalid_client`, `invalid_request`.
+        Some("invalid_grant") => Poll::InvalidGrant,
+        // `invalid_client`, `invalid_request`: Guild's own mistake.
         _ => Poll::Failed(ApiError::BadAnswer),
     }
 }
@@ -407,7 +434,6 @@ mod tests {
             ("cursor_expired", 410, ApiError::CursorExpired),
             ("payload_too_large", 413, ApiError::PayloadTooLarge),
             ("internal", 500, ApiError::Internal),
-            ("unauthorized", 403, ApiError::Unauthorized),
         ];
         for (code, http, want) in cases {
             assert_eq!(
@@ -431,7 +457,11 @@ mod tests {
     }
 
     #[test]
-    fn a_401_is_unauthorized_whatever_the_body_says() {
+    fn only_an_http_401_is_unauthorized() {
+        assert_eq!(
+            api_error(status(403), body("unauthorized").as_bytes(), None),
+            ApiError::BadAnswer
+        );
         assert_eq!(
             api_error(status(401), body("conflict").as_bytes(), None),
             ApiError::Unauthorized
@@ -494,6 +524,10 @@ mod tests {
         );
         assert_eq!(
             token_answer(status(400), &err("invalid_grant")),
+            Poll::InvalidGrant
+        );
+        assert_eq!(
+            token_answer(status(400), &err("invalid_client")),
             Poll::Failed(ApiError::BadAnswer)
         );
         assert_eq!(
@@ -689,6 +723,20 @@ mod tests {
                 assert_eq!(client.avatar(url).await, None, "{url}");
             }
         });
+        assert_eq!(
+            client
+                .avatar_url("https://cdn.discordapp.com/avatars/1/a_abc.gif")
+                .unwrap()
+                .as_str(),
+            "https://cdn.discordapp.com/avatars/1/a_abc.png?size=128"
+        );
+        assert!(
+            client
+                .avatar_url("https://avatars.steamstatic.com/x_full.jpg")
+                .is_some()
+        );
+        assert!(Client::new("http://journal.biem.cloud", None).is_err());
+        assert!(Client::new("https://journal.biem.cloud/app", None).is_err());
         let png = |len: usize| {
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{}",
@@ -739,7 +787,7 @@ mod tests {
             assert_eq!(client.device_token(&code.device_code).await, Poll::SlowDown);
             assert_eq!(
                 client.device_token("no-such-code").await,
-                Poll::Failed(ApiError::BadAnswer)
+                Poll::InvalidGrant
             );
             assert_eq!(stale.me().await, Err(ApiError::Unauthorized));
             assert_eq!(stale.sign_out().await, Err(ApiError::Unauthorized));

@@ -94,7 +94,7 @@ fn main() {
         .expect("the launcher window could not start")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
-                commands::gamejournal::stop_log_in(app);
+                commands::gamejournal::exit(app);
                 commands::game::stop_queue_on_exit(app);
                 commands::library::end_session_on_exit(app);
             }
@@ -190,6 +190,7 @@ fn bindings() -> tauri_specta::Builder<tauri::Wry> {
             commands::settings::steam_disconnect,
             commands::settings::open_twitch_console,
             commands::gamejournal::game_journal,
+            commands::gamejournal::game_journal_reserve,
             commands::gamejournal::game_journal_log_in,
             commands::gamejournal::game_journal_log_in_cancel,
             commands::gamejournal::game_journal_open_page,

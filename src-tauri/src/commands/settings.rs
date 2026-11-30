@@ -482,12 +482,6 @@ pub async fn update_setting(app: AppHandle, name: String, value: Option<String>)
                 }
             });
         }
-        if name == settings::GAMEJOURNAL_SERVER {
-            return app
-                .state::<AppState>()
-                .game_journal
-                .set_server(value.as_deref());
-        }
         let state = app.state::<AppState>();
         let conn = cache::db::open(&state.dirs.db)?;
         settings::update(&conn, &name, value.as_deref())?;
@@ -1124,6 +1118,7 @@ mod tests {
                     avatar: None,
                 }),
                 attention: false,
+                error: None,
             },
         };
         insta::assert_json_snapshot!(view, { ".appVersion" => "[version]", ".epicInstallDir" => "[path]" });

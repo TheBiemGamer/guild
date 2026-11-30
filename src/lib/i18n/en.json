@@ -78,6 +78,7 @@
   "msg.gameJournalBadServer": "Enter just the server's address, like https://journal.example.org.",
   "msg.gameJournalCodeExpired": "The code expired. Log in again.",
   "msg.gameJournalLogInStopped": "Login stopped.",
+  "msg.gameJournalLogInAgain": "Game Journal didn't confirm the login. Log in again.",
   "msg.gameJournalDenied": "The login was denied in Game Journal.",
   "msg.gameJournalLogOutFirst": "Log out before changing the server.",
   "msg.cantStartAmazonLogin": "Couldn't start the Amazon login. Try again.",

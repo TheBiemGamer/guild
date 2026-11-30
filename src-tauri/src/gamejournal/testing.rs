@@ -36,8 +36,24 @@ pub fn serve<A: Into<Answer>>(answers: Vec<A>) -> (String, std::thread::JoinHand
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let handle = std::thread::spawn(move || {
         let mut seen = Vec::new();
+        listener.set_nonblocking(true).unwrap();
         for answer in answers {
-            let (mut stream, _) = listener.accept().unwrap();
+            // Bounded, so a test whose client never comes fails instead of hanging.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(std::time::Instant::now() < deadline, "no request came");
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
             let mut request = Vec::new();
             let mut buf = [0; 4096];
             // The head, then as many body bytes as Content-Length says.

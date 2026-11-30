@@ -255,15 +255,19 @@ export const commands = {
 	openTwitchConsole: () => __TAURI_INVOKE<null>("open_twitch_console"),
 	/**  Settings' Game Journal row, refreshed from the server when logged in. */
 	gameJournal: () => __TAURI_INVOKE<GameJournalView>("game_journal"),
+	/**  An id for the next log-in, so it can be cancelled before it starts. */
+	gameJournalReserve: () => __TAURI_INVOKE<number>("game_journal_reserve"),
 	/**
-	 *  Logs in with the device flow: sends the code to show through `on_code`, opens the approval page, and waits for
-	 *  the owner. A new log-in stops the last; so do Cancel, closing Settings or the window, and quitting.
+	 *  Logs in as `attempt` against `server`, the address the owner sees (`None` for the default), saving it first:
+	 *  sends the code to show through `on_code`, opens the approval page, and waits for the owner. A newer log-in, Cancel,
+	 *  leaving Accounts, closing Settings, hiding the window and quitting stop it.
 	 */
-	gameJournalLogIn: (onCode: Channel<SignInCode>) => __TAURI_INVOKE<GameJournalView>("game_journal_log_in", { onCode }),
-	gameJournalLogInCancel: () => __TAURI_INVOKE<void>("game_journal_log_in_cancel"),
-	/**  Opens the running log-in's approval page again. */
-	gameJournalOpenPage: () => __TAURI_INVOKE<null>("game_journal_open_page"),
-	/**  Ends the session on the server (best effort), then forgets it here. */
+	gameJournalLogIn: (attempt: number, server: string | null, onCode: Channel<SignInCode>) => __TAURI_INVOKE<GameJournalView>("game_journal_log_in", { attempt, server, onCode }),
+	/**  Stops log-in `attempt`, running or queued. Never waits. */
+	gameJournalLogInCancel: (attempt: number) => __TAURI_INVOKE<void>("game_journal_log_in_cancel", { attempt }),
+	/**  Opens log-in `attempt`'s approval page again. */
+	gameJournalOpenPage: (attempt: number) => __TAURI_INVOKE<null>("game_journal_open_page", { attempt }),
+	/**  Forgets the log-in here, then ends the session on the server in the background. */
 	gameJournalLogOut: () => __TAURI_INVOKE<null>("game_journal_log_out"),
 	/**  Takes the dot down without logging in again. */
 	gameJournalDismiss: () => __TAURI_INVOKE<void>("game_journal_dismiss"),
@@ -475,14 +479,16 @@ export type GameInfo = {
 };
 
 export type GameJournalView = {
-	/**  The logged-in session's server, else the server address setting. */
+	/**  The logged-in session's server, else the server address set here. */
 	server: string,
 	defaultServer: string,
 	loggedIn: boolean,
-	/**  From the last `GET /api/v1/me`; `None` until one answered. */
+	/**  From the last `GET /api/v1/me` with this log-in; `None` until one answered. */
 	account: Account | null,
 	/**  Game Journal ended the session (a 401): the Settings dot until a log-in or Dismiss. */
 	attention: boolean,
+	/**  The keyring can't be read, or refused to forget a session Game Journal ended. */
+	error: Msg | null,
 };
 
 export type GamePrefix = {

@@ -1,8 +1,9 @@
 //! Game Journal, the optional web journal Guild logs in to (`.superpowers/2026-11-30-gamejournal-sync.md`).
 //!
 //! `Session` owns the whole lifecycle: the server setting, the keyring credential, the profile cache, the Settings dot
-//! and the one log-in attempt. Changes that must not interleave (a server change, starting an attempt, storing or
-//! forgetting the credential) take `life`; responses only apply to the session (`Life::session`) that sent them.
+//! and the one log-in attempt. Whatever touches the credential runs under `life` and bumps its generation, and every
+//! later effect (a profile, a 401, a cleanup) only applies to the generation that started it. Attempts are stopped
+//! without `life`, which a keyring unlock prompt can hold for a while.
 
 pub mod auth;
 pub mod client;
@@ -10,8 +11,9 @@ pub mod client;
 mod testing;
 
 use std::fmt;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -20,36 +22,88 @@ use serde::{Deserialize, Serialize};
 
 use crate::cache::db;
 use crate::msg::Msg;
-use crate::settings;
-use client::{ApiError, Client, Me, Token};
+use client::{ApiError, Client, DEFAULT_SERVER, Me, Poll, Token};
 
-/// A session token and the server origin that issued it; the token is only ever sent there.
+/// Debug and test builds keep their own Game Journal state, as they keep their own keyring entry
+/// (`settings::gamejournal_credential`), so one build never shows another build's account.
+const NS: &str = if cfg!(test) {
+    "_test"
+} else if cfg!(debug_assertions) {
+    "_debug"
+} else {
+    ""
+};
+
+fn key(base: &str) -> String {
+    format!("{base}{NS}")
+}
+
+/// Settings rows: the server address (an origin; none is the default), the profile from `GET /me` bound to the
+/// credential it was read with, and the dot after a 401.
+fn server_key() -> String {
+    key("gamejournal_server")
+}
+fn profile_key() -> String {
+    key("gamejournal_profile")
+}
+fn dot_key() -> String {
+    key("gamejournal_signed_out")
+}
+
+/// The server address set here; one this build refuses (another build's `http://localhost`) reads as the default.
+pub fn server(conn: &Connection) -> Result<String, Msg> {
+    Ok(db::setting(conn, &server_key())?
+        .and_then(|v| client::server_origin(&v).ok())
+        .unwrap_or_else(|| DEFAULT_SERVER.into()))
+}
+
+/// A session token, the server origin that issued it (the token is only ever sent there), and a non-secret id that
+/// ties the cached profile to this credential.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Credential {
     pub origin: String,
     pub token: Token,
+    pub id: String,
 }
 
 impl fmt::Debug for Credential {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Credential")
             .field("origin", &self.origin)
+            .field("id", &self.id)
             .finish_non_exhaustive()
     }
 }
 
-/// The keyring value.
 #[derive(Serialize, Deserialize)]
 struct Stored {
     origin: String,
     token: String,
+    id: String,
 }
 
 impl Credential {
+    fn new(origin: &str, token: Token) -> Self {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        Self {
+            origin: origin.into(),
+            token,
+            id: format!(
+                "{nanos:x}-{:x}-{:x}",
+                std::process::id(),
+                COUNT.fetch_add(1, Ordering::SeqCst)
+            ),
+        }
+    }
+
     fn to_json(&self) -> String {
         serde_json::to_string(&Stored {
             origin: self.origin.clone(),
             token: self.token.expose().to_string(),
+            id: self.id.clone(),
         })
         .expect("a credential serializes")
     }
@@ -58,9 +112,12 @@ impl Credential {
     fn from_json(json: &str) -> Option<Self> {
         let stored: Stored = serde_json::from_str(json).ok()?;
         let origin = client::server_origin(&stored.origin).ok()?;
-        (origin == stored.origin && !stored.token.is_empty()).then(|| Self {
-            origin,
-            token: Token::new(stored.token),
+        (origin == stored.origin && !stored.token.is_empty() && !stored.id.is_empty()).then(|| {
+            Self {
+                origin,
+                token: Token::new(stored.token),
+                id: stored.id,
+            }
         })
     }
 }
@@ -76,11 +133,11 @@ pub struct Keyring;
 
 impl CredentialStore for Keyring {
     fn load(&self) -> Result<Option<String>, Msg> {
-        settings::gamejournal_credential()
+        crate::settings::gamejournal_credential()
     }
 
     fn save(&self, value: Option<&str>) -> Result<(), Msg> {
-        settings::set_gamejournal_credential(value)
+        crate::settings::set_gamejournal_credential(value)
     }
 }
 
@@ -94,57 +151,76 @@ pub struct SignInCode {
     pub page: String,
 }
 
-struct Attempt {
-    id: u64,
-    origin: String,
-    user_code: Option<String>,
-}
-
-#[derive(Default)]
-struct Life {
-    attempt: Option<Attempt>,
-    next: u64,
-    /// Raised whenever the credential is stored or forgotten.
-    session: u64,
+/// The profile row: `GET /me`'s answer for the credential with `credential` as its id.
+#[derive(Serialize, Deserialize)]
+struct Profile {
+    credential: String,
+    me: Me,
 }
 
 pub struct Session<S> {
     store: S,
     db: PathBuf,
     avatars: PathBuf,
-    life: Mutex<Life>,
-    /// The running attempt's id (0 for none), readable without `life`, which may be held across keyring calls.
+    /// The credential's generation, raised whenever it is stored or forgotten; held across keyring calls.
+    life: Mutex<u64>,
+    /// `life`'s value, readable without waiting for it.
+    generation: AtomicU64,
+    /// Attempt ids handed out; ids below `floor` were stopped before or while starting.
+    next: AtomicU64,
+    floor: AtomicU64,
+    /// The running attempt, 0 for none.
     active: AtomicU64,
+    /// The running attempt's approval page, by attempt.
+    page: Mutex<Option<(u64, String)>>,
     stop: tokio::sync::Notify,
-    /// One profile refresh at a time; a refresh asked for meanwhile waits for it instead of starting another.
-    refreshing: tokio::sync::Mutex<()>,
+    /// The generation the last profile refresh ran for; a refresh asked for meanwhile reuses its answer.
+    refreshing: tokio::sync::Mutex<Option<u64>>,
     attention: AtomicBool,
+    /// A 401 for this generation whose keyring deletion failed; retried on the next refresh or Log out.
+    latched: Mutex<Option<(u64, Msg)>>,
+    /// Revocations still running in the background, for a bounded wait at exit.
+    late: AtomicUsize,
+    drained: tokio::sync::Notify,
 }
 
 impl<S: CredentialStore> Session<S> {
-    /// `avatars` is a cache folder.
-    pub fn new(store: S, db: PathBuf, avatars: PathBuf) -> Self {
+    /// `art` is the cache folder; avatars go in a folder of their own under it.
+    pub fn new(store: S, db: PathBuf, art: &Path) -> Self {
         Self {
             store,
             db,
-            avatars,
-            life: Mutex::default(),
+            avatars: art.join(key("gamejournal")),
+            life: Mutex::new(0),
+            generation: AtomicU64::new(0),
+            next: AtomicU64::new(0),
+            floor: AtomicU64::new(0),
             active: AtomicU64::new(0),
+            page: Mutex::new(None),
             stop: tokio::sync::Notify::new(),
-            refreshing: tokio::sync::Mutex::new(()),
+            refreshing: tokio::sync::Mutex::new(None),
             attention: AtomicBool::new(false),
+            latched: Mutex::new(None),
+            late: AtomicUsize::new(0),
+            drained: tokio::sync::Notify::new(),
         }
     }
 
-    fn life(&self) -> MutexGuard<'_, Life> {
+    fn life(&self) -> MutexGuard<'_, u64> {
         self.life.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Raises the generation; call with `life` held.
+    fn bump(&self, life: &mut u64) {
+        *life += 1;
+        self.generation.store(*life, Ordering::SeqCst);
     }
 
     fn conn(&self) -> Result<Connection, Msg> {
         db::open(&self.db).map_err(Msg::from)
     }
 
-    /// The stored credential; an unreadable one counts as none.
+    /// The stored credential; an unreadable one counts as none, a keyring that can't be read is an error.
     pub fn credential(&self) -> Result<Option<Credential>, Msg> {
         Ok(self.store.load()?.and_then(|json| {
             let credential = Credential::from_json(&json);
@@ -155,10 +231,18 @@ impl<S: CredentialStore> Session<S> {
         }))
     }
 
-    /// The session counter and the credential, read together.
     fn snapshot(&self) -> (u64, Result<Option<Credential>, Msg>) {
         let life = self.life();
-        (life.session, self.credential())
+        (*life, self.credential())
+    }
+
+    /// A 401 the keyring didn't let Guild act on, for the current generation.
+    pub fn latched(&self) -> Option<Msg> {
+        let latched = self.latched.lock().unwrap_or_else(|e| e.into_inner());
+        latched
+            .as_ref()
+            .filter(|(g, _)| *g == self.generation.load(Ordering::SeqCst))
+            .map(|(_, e)| e.clone())
     }
 
     /// The Settings dot: Game Journal ended the session, until a log-in or Dismiss.
@@ -167,180 +251,227 @@ impl<S: CredentialStore> Session<S> {
     }
 
     pub fn load_attention(&self, conn: &Connection) {
-        let on = db::setting(conn, settings::GAMEJOURNAL_SIGNED_OUT)
-            .ok()
-            .flatten()
-            .is_some();
+        let on = db::setting(conn, &dot_key()).ok().flatten().is_some();
         self.attention.store(on, Ordering::SeqCst);
     }
 
-    pub fn set_attention(&self, on: bool) {
+    /// Call with `life` held.
+    fn set_dot(&self, on: bool) {
         self.attention.store(on, Ordering::SeqCst);
         let saved = self.conn().and_then(|conn| {
-            db::set_setting(
-                &conn,
-                settings::GAMEJOURNAL_SIGNED_OUT,
-                on.then_some("true"),
-            )
-            .map_err(Msg::from)
+            db::set_setting(&conn, &dot_key(), on.then_some("true")).map_err(Msg::from)
         });
         if let Err(e) = saved {
             tracing::warn!("saving the Game Journal dot: {e}");
         }
     }
 
-    /// Changes the server address, never while logged in or during a log-in.
-    pub fn set_server(&self, value: Option<&str>) -> Result<(), Msg> {
-        let life = self.life();
-        if life.attempt.is_some() {
-            return Err(msg!(gameJournalLoggingIn));
+    /// Takes the dot down without logging in.
+    pub fn dismiss(&self) {
+        let _life = self.life();
+        self.set_dot(false);
+    }
+
+    /// The server address shown while logged out.
+    pub fn server(&self) -> Result<String, Msg> {
+        server(&self.conn()?)
+    }
+
+    /// An id for a log-in attempt; reserved before the attempt starts, so it can be stopped before it does.
+    pub fn reserve(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn alive(&self, id: u64) -> bool {
+        self.active.load(Ordering::SeqCst) == id
+    }
+
+    /// Stops attempt `id`, running or still queued, and nothing newer. Never waits for `life`.
+    pub fn cancel(&self, id: u64) {
+        // The floor first: an attempt starting meanwhile reads it after claiming `active`, and backs out.
+        self.floor.fetch_max(id + 1, Ordering::SeqCst);
+        _ = self
+            .active
+            .compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst);
+        self.stop.notify_waiters();
+    }
+
+    /// Stops every attempt reserved so far: the window hid, or the app is quitting. Never waits for `life`.
+    pub fn stop_all(&self) {
+        self.floor
+            .fetch_max(self.next.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
+        self.active.store(0, Ordering::SeqCst);
+        self.stop.notify_waiters();
+    }
+
+    /// Starts attempt `id` against `server` (the address the owner sees; `None` for the default), saving it as the
+    /// server setting. Refuses while logged in, and when `id` was stopped or a newer attempt runs.
+    fn begin(&self, id: u64, server: Option<&str>) -> Result<String, Msg> {
+        let _life = self.life();
+        let stopped = || msg!(gameJournalLogInStopped);
+        if id < self.floor.load(Ordering::SeqCst) {
+            return Err(stopped());
         }
         if self.credential()?.is_some() {
             return Err(msg!(gameJournalLogOutFirst));
         }
-        settings::update(&self.conn()?, settings::GAMEJOURNAL_SERVER, value)?;
-        drop(life);
-        Ok(())
-    }
-
-    /// Starts an attempt against the server as set now, ending any other; returns its id and the origin.
-    fn begin(&self) -> Result<(u64, String), Msg> {
-        let mut life = self.life();
-        let origin = settings::gamejournal_server(&self.conn()?)?;
-        life.next += 1;
-        let id = life.next;
-        life.attempt = Some(Attempt {
-            id,
-            origin: origin.clone(),
-            user_code: None,
-        });
-        self.active.store(id, Ordering::SeqCst);
-        self.stop.notify_waiters();
-        Ok((id, origin))
-    }
-
-    fn active(&self, id: u64) -> bool {
-        self.active.load(Ordering::SeqCst) == id
-    }
-
-    /// Ends the attempt `id` if it is still the running one.
-    fn end(&self, id: u64) {
-        let mut life = self.life();
-        if life.attempt.as_ref().is_some_and(|a| a.id == id) {
-            life.attempt = None;
-            self.active.store(0, Ordering::SeqCst);
+        let origin = match server.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(input) => client::server_origin(input)?,
+            None => DEFAULT_SERVER.to_string(),
+        };
+        let stored = (origin != DEFAULT_SERVER).then_some(origin.as_str());
+        db::set_setting(&self.conn()?, &server_key(), stored)?;
+        let mut current = self.active.load(Ordering::SeqCst);
+        loop {
+            if current > id {
+                return Err(stopped());
+            }
+            match self
+                .active
+                .compare_exchange(current, id, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => break,
+                Err(now) => current = now,
+            }
         }
-    }
-
-    /// Stops the running attempt, if any: Cancel, Settings closing, the window hiding, the app exiting.
-    pub fn cancel(&self) {
-        let mut life = self.life();
-        life.attempt = None;
-        self.active.store(0, Ordering::SeqCst);
+        if id < self.floor.load(Ordering::SeqCst) {
+            _ = self
+                .active
+                .compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst);
+            return Err(stopped());
+        }
+        // An older attempt that was running stops at its next check.
         self.stop.notify_waiters();
+        Ok(origin)
     }
 
-    /// The approval page of the running attempt, once it has a code.
-    pub fn page(&self) -> Option<String> {
-        let life = self.life();
-        let attempt = life.attempt.as_ref()?;
-        let client = Client::new(&attempt.origin, None).ok()?;
-        Some(client.device_page(attempt.user_code.as_deref()?))
+    /// The running attempt's approval page.
+    pub fn page(&self, id: u64) -> Option<String> {
+        let page = self.page.lock().unwrap_or_else(|e| e.into_inner());
+        page.as_ref()
+            .filter(|(of, _)| *of == id && self.alive(id))
+            .map(|(_, url)| url.clone())
     }
 
-    /// Stores the credential if attempt `id` is still running; false when it was stopped. One step under `life`,
-    /// so a cancel either comes first and nothing is stored, or after and the log-in stands.
+    /// Stores the credential if attempt `id` still runs, claiming it first, so a cancel either comes first and
+    /// nothing is stored, or after and the log-in stands. False when it was stopped.
     fn commit(&self, id: u64, credential: &Credential) -> Result<bool, Msg> {
         let mut life = self.life();
-        if !life.attempt.as_ref().is_some_and(|a| a.id == id) {
+        if self
+            .active
+            .compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
             return Ok(false);
         }
-        life.attempt = None;
-        self.active.store(0, Ordering::SeqCst);
         self.store.save(Some(&credential.to_json()))?;
-        life.session += 1;
-        drop(life);
-        self.set_attention(false);
+        self.bump(&mut life);
+        self.set_dot(false);
         Ok(true)
     }
 
-    /// Forgets the credential (first, whatever SQLite does), then the profile and avatar; with `only` set, only if
-    /// that session is still the current one. True when it forgot.
-    fn forget(&self, only: Option<u64>) -> Result<bool, Msg> {
-        let mut life = self.life();
-        if only.is_some_and(|s| s != life.session) {
-            return Ok(false);
+    /// Removes the cached avatars but `keep`. Call with `life` held.
+    fn clear_avatars(&self, keep: Option<&Path>) {
+        for entry in fs_err::read_dir(&self.avatars)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if Some(entry.path().as_path()) != keep {
+                _ = fs_err::remove_file(entry.path());
+            }
         }
-        self.store.save(None)?;
-        life.session += 1;
-        drop(life);
-        if let Err(e) = self.conn().and_then(|conn| set_profile(&conn, None)) {
+    }
+
+    /// Forgets the profile and its avatar. Call with `life` held.
+    fn clear_profile(&self) {
+        self.clear_avatars(None);
+        let cleared = self
+            .conn()
+            .and_then(|conn| db::set_setting(&conn, &profile_key(), None).map_err(Msg::from));
+        if let Err(e) = cleared {
             tracing::warn!("forgetting the Game Journal profile: {e}");
         }
-        self.remove_avatars(None);
+    }
+
+    /// Log out here: forgets the credential (the keyring first, whatever SQLite does) and returns it, so it can be
+    /// revoked on the server after. The dot goes down only when a credential was removed.
+    fn take(&self) -> Result<Option<Credential>, Msg> {
+        let mut life = self.life();
+        let credential = self.credential()?;
+        let latched = self.latched().is_some();
+        if credential.is_none() && !latched {
+            return Ok(None);
+        }
+        self.store.save(None)?;
+        self.bump(&mut life);
+        self.clear_profile();
+        self.set_dot(false);
+        Ok(credential)
+    }
+
+    /// Game Journal answered 401 for generation `generation`: forget it and raise the dot, unless a newer
+    /// generation replaced it. A keyring that refuses is latched and retried.
+    fn lose(&self, generation: u64) -> Result<bool, Msg> {
+        let mut life = self.life();
+        if *life != generation {
+            return Ok(false);
+        }
+        if let Err(e) = self.store.save(None) {
+            *self.latched.lock().unwrap_or_else(|e| e.into_inner()) = Some((generation, e.clone()));
+            return Err(e);
+        }
+        self.bump(&mut life);
+        self.clear_profile();
+        self.set_dot(true);
+        tracing::info!("Game Journal ended the session; logged out");
         Ok(true)
     }
 
-    /// Game Journal answered 401 for `session`: forget it and raise the dot, unless a newer session replaced it.
-    fn lose(&self, session: u64) -> bool {
-        match self.forget(Some(session)) {
-            Ok(true) => {
-                tracing::info!("Game Journal ended the session; logged out");
-                self.set_attention(true);
-                true
-            }
-            Ok(false) => false,
-            Err(e) => {
-                tracing::warn!("forgetting the Game Journal log-in: {e}");
-                false
-            }
-        }
-    }
-
-    pub fn profile(&self) -> Option<Me> {
-        profile(&self.conn().ok()?)
+    /// The cached profile, if it was read with `credential`.
+    pub fn profile(&self, credential: &Credential) -> Option<Me> {
+        let json = db::setting(&self.conn().ok()?, &profile_key()).ok()??;
+        let profile: Profile = serde_json::from_str(&json).ok()?;
+        (profile.credential == credential.id).then_some(profile.me)
     }
 
     /// The cached avatar for `url`, named by the URL, so a new URL never shows the old picture.
     pub fn avatar_file(&self, url: &str) -> PathBuf {
         use sha2::{Digest, Sha256};
         let hash = crate::tools::hex(&Sha256::digest(url.as_bytes()));
-        self.avatars
-            .join(format!("gamejournal-avatar-{}.jpg", &hash[..16]))
+        self.avatars.join(format!("{}.jpg", &hash[..16]))
     }
 
-    /// Removes every cached avatar but `keep`.
-    fn remove_avatars(&self, keep: Option<&Path>) {
-        for entry in fs_err::read_dir(&self.avatars)
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            let path = entry.path();
-            let ours = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("gamejournal-avatar"));
-            if ours && Some(path.as_path()) != keep {
-                _ = fs_err::remove_file(&path);
-            }
-        }
-    }
-
-    /// Stores what `GET /me` answered for `session`, unless that session has ended since.
-    fn save_profile(&self, session: u64, me: &Me, avatar: Option<Vec<u8>>) {
+    /// Stores what `GET /me` answered for `generation`, unless that generation has ended since. `jpeg` is the
+    /// avatar, already made small (`small_avatar`).
+    fn save_profile(&self, generation: u64, credential: &str, me: &Me, jpeg: Option<Vec<u8>>) {
         let life = self.life();
-        if life.session != session {
+        if *life != generation {
             return;
         }
         let file = me.avatar_url.as_deref().map(|url| self.avatar_file(url));
-        if let (Some(file), Some(bytes)) = (&file, avatar) {
-            save_avatar(&bytes, file);
+        if let (Some(file), Some(jpeg)) = (&file, jpeg) {
+            let tmp = file.with_extension("tmp");
+            let written = fs_err::create_dir_all(&self.avatars)
+                .and_then(|()| fs_err::write(&tmp, &jpeg))
+                .and_then(|()| fs_err::rename(&tmp, file));
+            if let Err(e) = written {
+                tracing::warn!("Game Journal avatar: {e}");
+            }
         }
-        self.remove_avatars(file.as_deref());
-        if let Err(e) = self.conn().and_then(|conn| set_profile(&conn, Some(me))) {
+        self.clear_avatars(file.as_deref());
+        let json = serde_json::to_string(&Profile {
+            credential: credential.into(),
+            me: me.clone(),
+        })
+        .expect("a profile serializes");
+        let saved = self.conn().and_then(|conn| {
+            db::set_setting(&conn, &profile_key(), Some(&json)).map_err(Msg::from)
+        });
+        if let Err(e) = saved {
             tracing::warn!("saving the Game Journal profile: {e}");
         }
+        drop(life);
     }
 }
 
@@ -355,27 +486,88 @@ impl<S: CredentialStore> Session<S> {
             .expect("Game Journal work panicked")
     }
 
-    /// Sleeps `pause` unless attempt `id` is stopped first; true when it should keep going.
-    async fn wait(&self, id: u64, pause: Duration) -> bool {
-        if !self.active(id) {
-            return false;
+    /// Resolves once attempt `id` is no longer the running one.
+    async fn stopped(&self, id: u64) {
+        loop {
+            let notified = self.stop.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.alive(id) {
+                return;
+            }
+            notified.await;
         }
-        let stopped = tokio::time::timeout(pause, self.stop.notified())
-            .await
-            .is_ok();
-        !stopped && self.active(id)
     }
 
-    /// Logs in with the device flow: hands the code to `on_code`, opens the approval page with `open`, polls until
-    /// the owner approves or denies, the code expires, or the attempt is stopped, then stores the credential.
+    /// Sleeps `pause` unless attempt `id` is stopped first; true when it should keep going.
+    async fn wait(&self, id: u64, pause: Duration) -> bool {
+        tokio::select! {
+            () = tokio::time::sleep(pause) => self.alive(id),
+            () = self.stopped(id) => false,
+        }
+    }
+
+    /// Runs `work` in the background, counted for `drain`.
+    fn late(self: &Arc<Self>, work: impl Future<Output = ()> + Send + 'static) {
+        self.late.fetch_add(1, Ordering::SeqCst);
+        let this = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            work.await;
+            if this.late.fetch_sub(1, Ordering::SeqCst) == 1 {
+                this.drained.notify_waiters();
+            }
+        });
+    }
+
+    /// Waits until the background revocations are done.
+    pub async fn drain(&self) {
+        loop {
+            let notified = self.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.late.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// One `/device/token` poll that a stop interrupts at once. If the server still answers with a token after
+    /// that, the session it made is ended again in the background.
+    async fn poll_once(self: &Arc<Self>, id: u64, client: &Client, device: &str) -> Poll {
+        let mut request = Box::pin({
+            let (client, device) = (client.clone(), device.to_string());
+            async move { client.device_token(&device).await }
+        });
+        tokio::select! {
+            answer = &mut request => answer,
+            () = self.stopped(id) => {
+                let origin = client.clone();
+                self.late(async move {
+                    if let Poll::Approved(token) = request.await {
+                        end_session(&origin.with_token(token)).await;
+                    }
+                });
+                Poll::Stopped
+            }
+        }
+    }
+
+    /// Logs in as attempt `id` (from `reserve`) against `server`: hands the code to `on_code`, opens the approval
+    /// page with `open`, polls until the owner approves or denies, the code expires, or the attempt is stopped, then
+    /// stores the credential and reads the profile.
     pub async fn log_in(
         self: &Arc<Self>,
+        id: u64,
+        server: Option<String>,
         on_code: impl FnOnce(SignInCode),
         open: impl Fn(&str),
     ) -> Result<(), Msg> {
-        let (id, origin) = self.run(Self::begin).await?;
+        let origin = self.run(move |s| s.begin(id, server.as_deref())).await?;
         let result = self.attempt(id, &origin, on_code, open).await;
-        self.end(id);
+        _ = self
+            .active
+            .compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst);
         result?;
         self.refresh().await;
         Ok(())
@@ -388,36 +580,36 @@ impl<S: CredentialStore> Session<S> {
         on_code: impl FnOnce(SignInCode),
         open: impl Fn(&str),
     ) -> Result<(), Msg> {
+        let stopped = || msg!(gameJournalLogInStopped);
         let client = Client::new(origin, None)?;
-        let code = client.device_code().await?;
+        let code = tokio::select! {
+            code = client.device_code() => code?,
+            () = self.stopped(id) => return Err(stopped()),
+        };
         let started = tokio::time::Instant::now();
-        {
-            let mut life = self.life();
-            match life.attempt.as_mut() {
-                Some(attempt) if attempt.id == id => {
-                    attempt.user_code = Some(code.user_code.clone())
-                }
-                _ => return Err(msg!(gameJournalLogInStopped)),
-            }
+        let page = client.device_page(&code.user_code);
+        *self.page.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, page.clone()));
+        if !self.alive(id) {
+            return Err(stopped());
         }
         on_code(SignInCode {
             user_code: auth::format_user_code(&code.user_code),
             page: client.device_page_label(),
         });
-        open(&client.device_page(&code.user_code));
+        if !self.alive(id) {
+            return Err(stopped());
+        }
+        open(&page);
         let device = code.device_code.as_str();
         let token = auth::poll_until_done(
             code.interval,
             code.expires_in,
             || started.elapsed(),
-            || client.device_token(device),
+            || self.poll_once(id, &client, device),
             |pause| self.wait(id, pause),
         )
         .await?;
-        let credential = Credential {
-            origin: origin.to_string(),
-            token,
-        };
+        let credential = Credential::new(origin, token);
         let committed = self
             .run({
                 let credential = credential.clone();
@@ -426,23 +618,39 @@ impl<S: CredentialStore> Session<S> {
             .await;
         if !matches!(committed, Ok(true)) {
             // Stopped while the server was answering, or the keyring refused it: end that session again.
-            revoke(&credential).await;
+            let client = client.with_token(credential.token);
+            self.late(async move { end_session(&client).await });
         }
         match committed {
             Ok(true) => Ok(()),
-            Ok(false) => Err(msg!(gameJournalLogInStopped)),
+            Ok(false) => Err(stopped()),
             Err(e) => Err(e),
         }
     }
 
-    /// Reads the profile from `GET /api/v1/me` and stores it with its avatar; a 401 logs out and raises the dot.
-    /// Fails quietly otherwise. Applies only to the session that asked.
+    /// Reads the profile from `GET /api/v1/me` and stores it with its avatar; an HTTP 401 logs out and raises the
+    /// dot. Fails quietly otherwise. Applies only to the generation that asked; a refresh asked for while another
+    /// runs for the same generation takes that one's answer.
     pub async fn refresh(self: &Arc<Self>) {
-        let Ok(_turn) = self.refreshing.try_lock() else {
-            drop(self.refreshing.lock().await);
-            return;
+        let wanted = self.generation.load(Ordering::SeqCst);
+        let mut last = match self.refreshing.try_lock() {
+            Ok(last) => last,
+            Err(_) => {
+                let last = self.refreshing.lock().await;
+                if *last == Some(wanted) {
+                    return;
+                }
+                last
+            }
         };
-        let (session, credential) = self.run(Self::snapshot).await;
+        let (generation, credential) = self.run(Self::snapshot).await;
+        *last = Some(generation);
+        if self.latched().is_some() {
+            if let Err(e) = self.run(move |s| s.lose(generation)).await {
+                tracing::warn!("forgetting the Game Journal log-in: {e}");
+            }
+            return;
+        }
         let credential = match credential {
             Ok(Some(c)) => c,
             Ok(None) => return,
@@ -458,61 +666,51 @@ impl<S: CredentialStore> Session<S> {
                     Some(url) if !self.avatar_file(url).exists() => client.avatar(url).await,
                     _ => None,
                 };
-                self.run(move |s| s.save_profile(session, &me, bytes)).await;
+                let id = credential.id;
+                self.run(move |s| {
+                    let jpeg = bytes.and_then(|b| small_avatar(&b));
+                    s.save_profile(generation, &id, &me, jpeg);
+                })
+                .await;
             }
             Err(ApiError::Unauthorized) => {
-                self.run(move |s| s.lose(session)).await;
+                if let Err(e) = self.run(move |s| s.lose(generation)).await {
+                    tracing::warn!("forgetting the Game Journal log-in: {e}");
+                }
             }
             Err(e) => tracing::warn!("Game Journal profile: {e:?}"),
         }
     }
 
-    /// Ends the session on the server (best effort), then forgets it here, whatever the server said.
+    /// Forgets the log-in here first, then ends the session on the server in the background.
     pub async fn log_out(self: &Arc<Self>) -> Result<(), Msg> {
-        let (session, credential) = self.run(Self::snapshot).await;
-        if let Some(credential) = credential? {
-            revoke(&credential).await;
+        if let Some(credential) = self.run(Self::take).await? {
+            match Client::new(&credential.origin, Some(credential.token)) {
+                Ok(client) => self.late(async move { end_session(&client).await }),
+                Err(e) => tracing::warn!("ending the Game Journal session: {e}"),
+            }
         }
-        self.run(move |s| {
-            s.forget(Some(session))?;
-            s.set_attention(false);
-            Ok(())
-        })
-        .await
+        Ok(())
     }
 }
 
-/// `DELETE /api/v1/session` with `credential`, best effort.
-async fn revoke(credential: &Credential) {
-    let ended = match Client::new(&credential.origin, Some(credential.token.clone())) {
-        Ok(client) => client.sign_out().await.map_err(|e| format!("{e:?}")),
-        Err(e) => Err(e.to_string()),
-    };
-    if let Err(e) = ended {
-        tracing::warn!("ending the Game Journal session: {e}");
+/// `DELETE /api/v1/session`, best effort.
+async fn end_session(client: &Client) {
+    if let Err(e) = client.sign_out().await {
+        tracing::warn!("ending the Game Journal session: {e:?}");
     }
 }
 
-pub fn profile(conn: &Connection) -> Option<Me> {
-    let json = db::setting(conn, settings::GAMEJOURNAL_PROFILE).ok()??;
-    serde_json::from_str(&json).ok()
-}
-
-pub fn set_profile(conn: &Connection, me: Option<&Me>) -> Result<(), Msg> {
-    let json = me.map(|m| serde_json::to_string(m).expect("a profile serializes"));
-    db::set_setting(conn, settings::GAMEJOURNAL_PROFILE, json.as_deref()).map_err(Msg::from)
-}
-
-/// Stores an avatar as a 96 px JPEG; false when it isn't a PNG or JPEG, is over 4096 px a side, or can't be written.
-pub fn save_avatar(bytes: &[u8], dest: &Path) -> bool {
-    let saved = || -> image::ImageResult<bool> {
+/// The avatar as a 96 px JPEG; `None` when it isn't a PNG or JPEG or is over 4096 px a side.
+pub fn small_avatar(bytes: &[u8]) -> Option<Vec<u8>> {
+    let small = || -> image::ImageResult<Option<Vec<u8>>> {
         let mut reader =
             image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
         if !matches!(
             reader.format(),
             Some(image::ImageFormat::Png | image::ImageFormat::Jpeg)
         ) {
-            return Ok(false);
+            return Ok(None);
         }
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(4096);
@@ -520,15 +718,16 @@ pub fn save_avatar(bytes: &[u8], dest: &Path) -> bool {
         limits.max_alloc = Some(128 << 20);
         reader.limits(limits);
         let small = image::DynamicImage::ImageRgb8(reader.decode()?.thumbnail(96, 96).to_rgb8());
-        let tmp = dest.with_extension("tmp");
-        fs_err::create_dir_all(dest.parent().unwrap_or(Path::new(".")))?;
-        small.save_with_format(&tmp, image::ImageFormat::Jpeg)?;
-        fs_err::rename(&tmp, dest)?;
-        Ok(true)
+        let mut jpeg = Vec::new();
+        small.write_to(
+            &mut std::io::Cursor::new(&mut jpeg),
+            image::ImageFormat::Jpeg,
+        )?;
+        Ok(Some(jpeg))
     };
-    saved().unwrap_or_else(|e| {
+    small().unwrap_or_else(|e| {
         tracing::warn!("Game Journal avatar: {e}");
-        false
+        None
     })
 }
 

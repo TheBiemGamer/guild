@@ -132,11 +132,12 @@ export function installProton(kind: ProtonKind, tag: string, onPercent: (percent
   channel.onmessage = onPercent
   return commands.installProton(kind, tag, channel)
 }
-/** Logs in to Game Journal; `onCode` hears the code to show while Guild waits for the owner to approve it. */
-export function gameJournalLogIn(onCode: (code: SignInCode) => void) {
+/** Logs in to Game Journal as `attempt` against `server` (null for the default); `onCode` hears the code to show
+ * while Guild waits for the owner to approve it. */
+export function gameJournalLogIn(attempt: number, server: string | null, onCode: (code: SignInCode) => void) {
   const channel = new Channel<SignInCode>()
   channel.onmessage = onCode
-  return commands.gameJournalLogIn(channel)
+  return commands.gameJournalLogIn(attempt, server, channel)
 }
 
 /** The system folder picker; null when it was closed without picking. */

@@ -48,6 +48,7 @@ expression: view
       "displayName": "Test",
       "avatar": null
     },
-    "attention": false
+    "attention": false,
+    "error": null
   }
 }

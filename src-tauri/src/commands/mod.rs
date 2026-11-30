@@ -154,7 +154,7 @@ impl AppState {
         let game_journal = std::sync::Arc::new(crate::gamejournal::Session::new(
             crate::gamejournal::Keyring,
             dirs.db.clone(),
-            dirs.art.clone(),
+            &dirs.art,
         ));
         Self {
             started: Instant::now(),
