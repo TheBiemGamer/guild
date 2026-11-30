@@ -30,8 +30,16 @@ pub fn after(before: impl FnOnce() + Send + 'static, text: String) -> Answer {
 
 /// Serves `answers` in order; returns the origin and, once all were sent, the requests (head and body).
 pub fn serve<A: Into<Answer>>(answers: Vec<A>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    serve_on(0, answers)
+}
+
+/// `serve` on `port`; 0 picks a free one.
+pub fn serve_on<A: Into<Answer>>(
+    port: u16,
+    answers: Vec<A>,
+) -> (String, std::thread::JoinHandle<Vec<String>>) {
     let answers: Vec<Answer> = answers.into_iter().map(Into::into).collect();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let handle = std::thread::spawn(move || {
         let mut seen = Vec::new();

@@ -186,6 +186,55 @@ impl fmt::Debug for DeviceCode {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusPage {
+    pub statuses: Vec<StatusRow>,
+    pub cursor: String,
+    pub has_more: bool,
+}
+
+/// A game's current status on Game Journal, with its copy keys as the owner sees them.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusRow {
+    pub game_id: String,
+    pub status: String,
+    pub at: String,
+    pub copy_keys: Vec<String>,
+}
+
+/// One item's answer from `POST /api/v1/statuses`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum ItemResult {
+    Failed { error: ItemError },
+    Done(Taken),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Taken {
+    pub game_id: String,
+    #[serde(default)]
+    pub separate: Vec<Separate>,
+}
+
+/// A card key left on its own game, which holds the owner's writing.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Separate {
+    pub key: String,
+    pub game_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemError {
+    pub code: String,
+    pub retry_after: Option<u64>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Poll {
     Approved(Token),
@@ -258,7 +307,13 @@ impl Client {
     }
 
     async fn v1(&self, method: Method, path: &str) -> Result<reqwest::Response, ApiError> {
-        let mut request = self.http.request(method, self.url(path));
+        self.send(self.http.request(method, self.url(path))).await
+    }
+
+    async fn send(
+        &self,
+        mut request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, ApiError> {
         if let Some(token) = &self.token {
             request = request.bearer_auth(token.expose());
         }
@@ -285,6 +340,44 @@ impl Client {
 
     pub async fn sign_out(&self) -> Result<(), ApiError> {
         self.v1(Method::DELETE, "/api/v1/session").await.map(drop)
+    }
+
+    /// `POST /api/v1/statuses`: one result per item, in order.
+    pub async fn push_statuses<T: serde::Serialize>(
+        &self,
+        items: &[T],
+    ) -> Result<Vec<ItemResult>, ApiError> {
+        #[derive(Deserialize)]
+        struct Answer {
+            results: Vec<ItemResult>,
+        }
+        let request = self
+            .http
+            .post(self.url("/api/v1/statuses"))
+            .json(&serde_json::json!({ "items": items }));
+        let answer: Answer = self
+            .send(request)
+            .await?
+            .json()
+            .await
+            .map_err(|_| ApiError::BadAnswer)?;
+        if answer.results.len() != items.len() {
+            return Err(ApiError::BadAnswer);
+        }
+        Ok(answer.results)
+    }
+
+    /// One page of `GET /api/v1/statuses`, from `since` (a cursor) or from the start.
+    pub async fn statuses(&self, since: Option<&str>) -> Result<StatusPage, ApiError> {
+        let mut url = self.url("/api/v1/statuses");
+        if let Some(since) = since {
+            url.query_pairs_mut().append_pair("since", since);
+        }
+        self.send(self.http.get(url))
+            .await?
+            .json()
+            .await
+            .map_err(|_| ApiError::BadAnswer)
     }
 
     /// Where to fetch an avatar: this server, or a known avatar host over https, never with credentials in it.

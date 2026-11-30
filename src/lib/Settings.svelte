@@ -3,7 +3,7 @@
   import { onMount, tick, untrack } from 'svelte'
   import * as api from './api'
   import { commands, type PrefixView, type ProtonKind, type ReleaseView, type SettingsView, type SignInCode, type UpdateInfo } from './bindings'
-  import { protonName, sizeLabel } from './format'
+  import { protonName, sizeLabel, syncedLabel } from './format'
   import StoreIcon from './StoreIcon.svelte'
   import Tip from './Tip.svelte'
   import SteamLogin from './SteamLogin.svelte'
@@ -1302,7 +1302,8 @@
                               {:else if journal.account}
                                 <small class="account">
                                   {#if journal.account.avatar}<img src={api.url(journal.account.avatar)} width="16" height="16" alt="" />{/if}
-                                  {journal.account.displayName} · @{journal.account.username}{#if journalHost}&nbsp;· {journalHost}{/if}
+                                  {journal.account.displayName} · @{journal.account.username}{#if journalHost}&nbsp;· {journalHost}{/if}{#if journal.synced !== null}&nbsp;·
+                                    {syncedLabel(journal.synced)}{/if}
                                 </small>
                               {/if}
                             </div>

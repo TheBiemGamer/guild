@@ -99,6 +99,18 @@ const STEPS: &[&str] = &[
     INSERT INTO game_prefs (key, name, value)
         SELECT key, 'gog_save_ts', json FROM info WHERE kind = 'gog-save-ts';
     DELETE FROM info WHERE kind IN ('cloud-saves-sync', 'gog-save-ts');",
+    // 7: Game Journal status sync, per account (`scope`) and card: the copy keys last sent (NULL until a push), the
+    // status and time Game Journal last took or gave, and the server's games for the card (`gamejournal::statuses`).
+    "CREATE TABLE gj_status_sync (
+        scope TEXT NOT NULL,
+        card TEXT NOT NULL,
+        keys TEXT,
+        status TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        game_id TEXT,
+        separate TEXT,
+        PRIMARY KEY (scope, card)
+    );",
 ];
 
 /// Opens the database and brings its schema up to date. Every connection goes through here.
@@ -390,6 +402,37 @@ pub const HIDDEN: &str = "hidden";
 /// The play status of a copy, `"{status}:{unix seconds}"` (`view::parse_status`).
 pub const STATUS: &str = "status";
 
+/// The statuses stored on these copies, with when each was set.
+fn statuses<'a>(
+    conn: &Connection,
+    keys: &'a [String],
+) -> Result<Vec<(&'a str, PlayStatus, i64)>, Error> {
+    let mut rows = Vec::new();
+    for key in keys {
+        if let Some((status, at)) = pref(conn, key, STATUS)?.as_deref().and_then(parse_status) {
+            rows.push((key.as_str(), status, at));
+        }
+    }
+    Ok(rows)
+}
+
+fn write_status(
+    conn: &Connection,
+    keys: &[String],
+    status: PlayStatus,
+    at: i64,
+) -> Result<(), Error> {
+    let value = format!("{}:{at}", status.as_str());
+    keys.iter()
+        .try_for_each(|key| set_pref(conn, key, STATUS, Some(&value)))
+}
+
+/// `at`, or a second after the game's last status when that was set in the same second or later: Game Journal
+/// identifies a status by its whole-second time, so a second edit within one second would read as a retry.
+fn after_last(rows: &[(&str, PlayStatus, i64)], at: i64) -> i64 {
+    rows.iter().map(|&(_, _, set)| set + 1).fold(at, i64::max)
+}
+
 /// Writes the status to every copy key in one transaction.
 pub fn set_status(
     conn: &mut Connection,
@@ -397,11 +440,9 @@ pub fn set_status(
     status: PlayStatus,
     at: i64,
 ) -> Result<(), Error> {
-    let tx = conn.transaction()?;
-    let value = format!("{}:{at}", status.as_str());
-    for key in keys {
-        set_pref(&tx, key, STATUS, Some(&value))?;
-    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let at = after_last(&statuses(&tx, keys)?, at);
+    write_status(&tx, keys, status, at)?;
     tx.commit()?;
     Ok(())
 }
@@ -409,19 +450,29 @@ pub fn set_status(
 /// A launch moves a game to Playing only while its newest status is Backlog (or none). Returns whether it wrote.
 pub fn start_playing(conn: &mut Connection, keys: &[String], at: i64) -> Result<bool, Error> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut rows = Vec::new();
-    for key in keys {
-        if let Some((status, set_at)) = pref(&tx, key, STATUS)?.as_deref().and_then(parse_status) {
-            rows.push((key.as_str(), status, set_at));
-        }
-    }
+    let rows = statuses(&tx, keys)?;
+    let at = after_last(&rows, at);
     if newest_status(rows) != PlayStatus::Backlog {
         return Ok(false);
     }
-    let value = format!("{}:{at}", PlayStatus::Playing.as_str());
-    for key in keys {
-        set_pref(&tx, key, STATUS, Some(&value))?;
+    write_status(&tx, keys, PlayStatus::Playing, at)?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// A status from Game Journal: written to every copy key only when newer than every status stored on them (a tie
+/// keeps the local one). Returns whether it wrote.
+pub fn take_status(
+    conn: &mut Connection,
+    keys: &[String],
+    status: PlayStatus,
+    at: i64,
+) -> Result<bool, Error> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if statuses(&tx, keys)?.iter().any(|&(_, _, set)| set >= at) {
+        return Ok(false);
     }
+    write_status(&tx, keys, status, at)?;
     tx.commit()?;
     Ok(true)
 }
@@ -871,6 +922,12 @@ mod tests {
             ["id", "name", "exe", "args", "added"]
         );
         assert_eq!(columns(&conn, "gog_installs"), ["key", "path"]);
+        assert_eq!(
+            columns(&conn, "gj_status_sync"),
+            [
+                "scope", "card", "keys", "status", "at", "game_id", "separate"
+            ]
+        );
         set_pref(&conn, "epic-A", "cloud_saves", Some("on")).unwrap();
         set_pref(&conn, "epic-A", "cloud_saves", Some("off")).unwrap();
         assert_eq!(
@@ -1236,12 +1293,16 @@ mod tests {
         );
         set_status(&mut conn, &keys, PlayStatus::Backlog, 20).unwrap();
         assert!(start_playing(&mut conn, &keys, 30).unwrap());
-        for kept in [PlayStatus::Playing, PlayStatus::Beaten, PlayStatus::Dropped] {
-            set_status(&mut conn, &keys, kept, 40).unwrap();
-            assert!(!start_playing(&mut conn, &keys, 50).unwrap());
+        for (at, kept) in [
+            (40, PlayStatus::Playing),
+            (60, PlayStatus::Beaten),
+            (80, PlayStatus::Dropped),
+        ] {
+            set_status(&mut conn, &keys, kept, at).unwrap();
+            assert!(!start_playing(&mut conn, &keys, at + 10).unwrap());
             assert_eq!(
                 pref(&conn, "epic-A", STATUS).unwrap(),
-                Some(format!("{}:40", kept.as_str()))
+                Some(format!("{}:{at}", kept.as_str()))
             );
         }
     }
@@ -1261,6 +1322,52 @@ mod tests {
         }
         set_pref(&conn, "steam-1", STATUS, Some("beaten:400")).unwrap();
         assert!(!start_playing(&mut conn, &keys, 500).unwrap());
+    }
+
+    #[test]
+    fn a_second_edit_in_the_same_second_is_a_second_later() {
+        let mut conn = memory();
+        let keys = ["steam-1".to_string(), "epic-A".to_string()];
+        set_status(&mut conn, &keys, PlayStatus::Playing, 100).unwrap();
+        set_status(&mut conn, &keys, PlayStatus::Beaten, 100).unwrap();
+        assert_eq!(
+            pref(&conn, "epic-A", STATUS).unwrap().as_deref(),
+            Some("beaten:101")
+        );
+        // A status from Game Journal stamped ahead of this clock still ends up older.
+        set_pref(&conn, "steam-1", STATUS, Some("dropped:500")).unwrap();
+        set_status(&mut conn, &keys, PlayStatus::Backlog, 200).unwrap();
+        assert!(start_playing(&mut conn, &keys, 200).unwrap());
+        assert_eq!(
+            pref(&conn, "steam-1", STATUS).unwrap().as_deref(),
+            Some("playing:502")
+        );
+        set_status(&mut conn, &keys, PlayStatus::Dropped, 900).unwrap();
+        assert_eq!(
+            pref(&conn, "steam-1", STATUS).unwrap().as_deref(),
+            Some("dropped:900")
+        );
+    }
+
+    #[test]
+    fn a_status_from_game_journal_takes_only_when_newer() {
+        let mut conn = memory();
+        let keys = ["steam-1".to_string(), "epic-A".to_string()];
+        assert!(take_status(&mut conn, &keys, PlayStatus::Playing, 100).unwrap());
+        set_pref(&conn, "epic-A", STATUS, Some("beaten:200")).unwrap();
+        assert!(!take_status(&mut conn, &keys, PlayStatus::Dropped, 200).unwrap());
+        assert!(!take_status(&mut conn, &keys, PlayStatus::Dropped, 150).unwrap());
+        assert_eq!(
+            pref(&conn, "steam-1", STATUS).unwrap().as_deref(),
+            Some("playing:100")
+        );
+        assert!(take_status(&mut conn, &keys, PlayStatus::Dropped, 201).unwrap());
+        for key in &keys {
+            assert_eq!(
+                pref(&conn, key, STATUS).unwrap().as_deref(),
+                Some("dropped:201")
+            );
+        }
     }
 
     #[test]

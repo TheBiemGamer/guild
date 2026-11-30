@@ -37,6 +37,13 @@ fn change<T>(state: &AppState, f: impl FnOnce(&mut rusqlite::Connection) -> Res<
     Ok(out)
 }
 
+/// Reads the lists again after Game Journal changed them, and tells the next poll.
+pub(super) fn reread(state: &AppState) -> Res<()> {
+    change(state, |_| Ok(()))?;
+    state.lock().library_changed = true;
+    Ok(())
+}
+
 async fn set_flag(app: AppHandle, key: String, name: &'static str, on: bool) -> Res<()> {
     blocking(move || {
         let keys = copy_keys(&app.state::<AppState>(), &key)?;
@@ -70,7 +77,9 @@ pub async fn set_status(app: AppHandle, key: String, status: PlayStatus) -> Res<
         change(&state, |conn| {
             cache::db::set_status(conn, &keys, status, crate::library::unix_now())
                 .map_err(Msg::from)
-        })
+        })?;
+        state.game_journal.wake_statuses();
+        Ok(())
     })
     .await
 }
@@ -78,11 +87,13 @@ pub async fn set_status(app: AppHandle, key: String, status: PlayStatus) -> Res<
 /// A launch moves a Backlog game to Playing; anything else is left as it is.
 pub(crate) fn start_playing(state: &AppState, key: &str) -> Res<()> {
     let keys = copy_keys(state, key)?;
-    change(state, |conn| {
-        cache::db::start_playing(conn, &keys, crate::library::unix_now())
-            .map(drop)
-            .map_err(Msg::from)
-    })
+    let moved = change(state, |conn| {
+        cache::db::start_playing(conn, &keys, crate::library::unix_now()).map_err(Msg::from)
+    })?;
+    if moved {
+        state.game_journal.wake_statuses();
+    }
+    Ok(())
 }
 
 /// Every collection by name, with how many games are in it.

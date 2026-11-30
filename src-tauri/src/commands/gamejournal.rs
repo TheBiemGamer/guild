@@ -2,6 +2,7 @@
 //! to the UI. The token never reaches the UI or the log.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -11,6 +12,8 @@ use tauri::{AppHandle, Manager};
 use super::{AppState, Res, allow, blocking};
 use crate::gamejournal::SignInCode;
 use crate::gamejournal::client::DEFAULT_SERVER;
+use crate::gamejournal::statuses::Card;
+use crate::library::ProviderKind;
 use crate::msg::Msg;
 
 #[derive(Serialize, specta::Type)]
@@ -26,6 +29,8 @@ pub struct GameJournalView {
     pub(super) attention: bool,
     /// The keyring can't be read, or refused to forget a session Game Journal ended.
     pub(super) error: Option<Msg>,
+    /// When play statuses last synced with this log-in, in Unix seconds.
+    pub(super) synced: Option<i64>,
 }
 
 #[derive(Serialize, specta::Type)]
@@ -66,6 +71,7 @@ pub(super) fn view(app: &AppHandle) -> Res<GameJournalView> {
         account,
         attention: session.attention(),
         error: read_error.or_else(|| session.latched()),
+        synced: credential.as_ref().and_then(|c| session.statuses_synced(c)),
     })
 }
 
@@ -143,6 +149,7 @@ pub async fn game_journal_log_in(
         },
     );
     publish(&app, log_in).await?;
+    app.state::<AppState>().game_journal.wake_statuses();
     view_now(app).await
 }
 
@@ -187,4 +194,61 @@ pub async fn game_journal_log_out(app: AppHandle) -> Res<()> {
 pub async fn game_journal_dismiss(app: AppHandle) {
     let session = app.state::<AppState>().game_journal.clone();
     publish(&app, blocking(move || session.dismiss())).await;
+}
+
+/// The first status sync waits this long after start, so the start-up scans come first.
+const SYNC_AFTER_START: Duration = Duration::from_secs(10);
+/// Status changes this close together go up in one sync.
+const SYNC_SETTLE: Duration = Duration::from_secs(3);
+const SYNC_EVERY: Duration = Duration::from_secs(15 * 60);
+
+/// Syncs play statuses with Game Journal while logged in: after start, after a status change and every 15 minutes,
+/// one sync at a time. Never during the scroll benchmark.
+pub(super) fn start_status_sync(app: &AppHandle) {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if super::library::bench_speed().is_some() || STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let session = app.state::<AppState>().game_journal.clone();
+        tokio::time::sleep(SYNC_AFTER_START).await;
+        loop {
+            sync_statuses(&app).await;
+            tokio::select! {
+                () = tokio::time::sleep(SYNC_EVERY) => {}
+                () = session.woken() => {
+                    while tokio::time::timeout(SYNC_SETTLE, session.woken()).await.is_ok() {}
+                }
+            }
+        }
+    });
+}
+
+async fn sync_statuses(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let cards = {
+        let s = state.lock();
+        s.entries
+            .iter()
+            .map(|e| Card {
+                key: e.key.clone(),
+                keys: e.copies.iter().map(|&i| s.games[i].key()).collect(),
+                epic_cover: e
+                    .copies
+                    .iter()
+                    .map(|&i| &s.games[i])
+                    .find(|g| g.provider == ProviderKind::Epic)
+                    .and_then(|g| g.art.cover.url.clone()),
+            })
+            .collect()
+    };
+    let session = state.game_journal.clone();
+    if publish(app, session.sync_statuses(cards)).await > 0 {
+        let app = app.clone();
+        let reread = blocking(move || super::lists::reread(&app.state::<AppState>())).await;
+        if let Err(e) = reread {
+            tracing::warn!("reading play statuses from Game Journal: {e}");
+        }
+    }
 }

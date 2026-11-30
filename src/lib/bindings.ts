@@ -486,6 +486,8 @@ export type GameJournalView = {
 	attention: boolean,
 	/**  The keyring can't be read, or refused to forget a session Game Journal ended. */
 	error: Msg | null,
+	/**  When play statuses last synced with this log-in, in Unix seconds. */
+	synced: number | null,
 };
 
 export type GamePrefix = {

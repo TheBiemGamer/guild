@@ -8,7 +8,7 @@ use super::testing::{after, closed_port, reply, serve};
 use super::*;
 
 #[derive(Default)]
-struct Fake {
+pub(super) struct Fake {
     value: Mutex<Option<String>>,
     /// The keyring can't be read or written.
     locked: AtomicBool,
@@ -41,9 +41,9 @@ impl CredentialStore for Fake {
     }
 }
 
-type Test = Arc<Session<Fake>>;
+pub(super) type Test = Arc<Session<Fake>>;
 
-fn session(dir: &tempfile::TempDir) -> Test {
+pub(super) fn session(dir: &tempfile::TempDir) -> Test {
     Arc::new(Session::new(
         Fake::default(),
         dir.path().join("t.sqlite"),
@@ -64,7 +64,7 @@ fn pair(origin: &str, token: &str) -> Option<(String, String)> {
 }
 
 /// Logs a credential in as a finished attempt would; returns it.
-fn logged_in(session: &Session<Fake>, origin: &str, token: &str) -> Credential {
+pub(super) fn logged_in(session: &Session<Fake>, origin: &str, token: &str) -> Credential {
     let id = session.reserve();
     session.begin(id, Some(origin)).unwrap();
     let credential = Credential::new(origin, Token::new(token.into()));
@@ -95,7 +95,7 @@ fn token_answer(token: &str) -> String {
     )
 }
 
-fn me_answer(name: &str) -> String {
+pub(super) fn me_answer(name: &str) -> String {
     reply(
         "200 OK",
         "",
@@ -103,7 +103,7 @@ fn me_answer(name: &str) -> String {
     )
 }
 
-fn unauthorized() -> String {
+pub(super) fn unauthorized() -> String {
     reply(
         "401 Unauthorized",
         "",

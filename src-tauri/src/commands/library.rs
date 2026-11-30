@@ -324,6 +324,7 @@ pub async fn load_cache(app: AppHandle) -> Res<ViewPrefs> {
         super::game::restore_queue(&app, &conn);
         refresh_owned(app.clone(), false);
         fill_twins(app.clone());
+        super::gamejournal::start_status_sync(&app);
         let saved = settings::load(&conn);
         let updated_to = settings::take_updated(&conn, &app.package_info().version.to_string());
         Ok(ViewPrefs {

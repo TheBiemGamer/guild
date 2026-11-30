@@ -1119,6 +1119,7 @@ mod tests {
                 }),
                 attention: false,
                 error: None,
+                synced: Some(1_764_000_000),
             },
         };
         insta::assert_json_snapshot!(view, { ".appVersion" => "[version]", ".epicInstallDir" => "[path]" });
