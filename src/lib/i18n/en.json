@@ -67,7 +67,6 @@
   "msg.gameJournalLoggedOut": "Logged out of Game Journal.",
   "msg.gameJournalBusy": "Game Journal is busy. Try again later.",
   "msg.gameJournalBusyFor": "Game Journal is busy. Try again in {seconds} s.",
-  "msg.gameJournalLoggingIn": "Cancel the login before changing the server.",
   "msg.gameJournalNotFound": "Game Journal doesn't have that.",
   "msg.gameJournalRefused": "Game Journal didn't accept that.",
   "msg.gameJournalConflict": "This changed in Game Journal too.",

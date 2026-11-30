@@ -311,30 +311,52 @@
     ;(journalLogOut ?? journalLogIn ?? journalCancel)?.focus()
   }
 
+  /** Counts Log in presses; Cancel bumps it too, so a press that was cancelled or replaced leaves the row alone. */
+  let journalRun = 0
+  const stoppedOnPurpose = (e: unknown) => (e as { code?: string })?.code === 'gameJournalLogInStopped'
+
   const journalLogInNow = () =>
     inJournalRow(async () => {
+      const run = ++journalRun
       journalError = null
       journalCode = null
       journalWaiting = true
       tick().then(() => journalCancel?.focus())
+      let ok = false
       try {
         const attempt = await commands.gameJournalReserve()
+        // Cancelled, or Settings closed, while the id was on its way.
+        if (run !== journalRun || !mounted) return commands.gameJournalLogInCancel(attempt)
         journalAttempt = attempt
-        if (!mounted) return commands.gameJournalLogInCancel(attempt)
-        await api.gameJournalLogIn(attempt, journalServer.trim() || null, (code) => (journalCode = code))
+        await api.gameJournalLogIn(attempt, journalServer.trim() || null, (code) => run === journalRun && (journalCode = code))
+        ok = true
       } catch (e) {
-        // Cancel, a tab change and closing Settings stop it on purpose.
-        if ((e as { code?: string })?.code !== 'gameJournalLogInStopped') journalError = api.message(e)
+        if (run === journalRun && !stoppedOnPurpose(e)) journalError = api.message(e)
+      } finally {
+        if (run === journalRun) journalAttempt = null
       }
-      journalAttempt = null
       await onchange()
+      if (run !== journalRun) return
       // Busy until the outcome is on screen, so a second click can't start another log-in.
       journalWaiting = false
       journalCode = null
+      const shown = view.gameJournal
+      if (ok)
+        commands.gameJournal().then(
+          (fresh) => view.gameJournal === shown && (view.gameJournal = fresh),
+          () => {},
+        )
     })
 
+  /** Folds the panel at once; the id names only this press's log-in, so a newer one is safe. */
   function cancelJournal() {
+    if (!journalWaiting) return
+    journalRun++
     if (journalAttempt !== null) commands.gameJournalLogInCancel(journalAttempt)
+    journalAttempt = null
+    journalWaiting = false
+    journalCode = null
+    tick().then(() => journalLogIn?.focus())
   }
 
   const journalLogOutNow = () =>
@@ -345,9 +367,10 @@
         await commands.gameJournalLogOut()
       } catch (e) {
         journalError = api.message(e)
+      } finally {
+        journalBusy = false
       }
       await onchange()
-      journalBusy = false
     })
 
   const dismissJournal = () =>
@@ -362,7 +385,7 @@
     try {
       await commands.gameJournalOpenPage(journalAttempt)
     } catch (e) {
-      journalError = api.message(e)
+      if (!stoppedOnPurpose(e)) journalError = api.message(e)
     }
   }
 
@@ -717,7 +740,7 @@
   /** Each section starts at its top, also when the one before was scrolled down. */
   function show(name: string) {
     // The code panel lives on Accounts; a log-in nobody can see stops.
-    if (name !== 'accounts' && journalWaiting) cancelJournal()
+    if (name !== 'accounts') cancelJournal()
     active = name
     main.scrollTop = 0
   }

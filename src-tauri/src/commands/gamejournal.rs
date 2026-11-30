@@ -1,6 +1,7 @@
 //! Logging in to Game Journal from Settings. `gamejournal::Session` owns the lifecycle; these commands only bridge it
 //! to the UI. The token never reaches the UI or the log.
 
+use std::future::Future;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -76,9 +77,15 @@ fn open(url: &str) -> Res<()> {
     crate::platform::open_url(url).map_err(Msg::from)
 }
 
-/// The dot may have changed: the next poll re-reads the library, which carries it.
-fn publish(app: &AppHandle) {
-    app.state::<AppState>().lock().library_changed = true;
+/// The library carries the dot, so the next poll re-reads it when `work` moved the dot.
+async fn publish<T>(app: &AppHandle, work: impl Future<Output = T>) -> T {
+    let state = app.state::<AppState>();
+    let before = state.game_journal.attention();
+    let result = work.await;
+    if state.game_journal.attention() != before {
+        state.lock().library_changed = true;
+    }
+    result
 }
 
 async fn view_now(app: AppHandle) -> Res<GameJournalView> {
@@ -90,8 +97,7 @@ async fn view_now(app: AppHandle) -> Res<GameJournalView> {
 #[specta::specta]
 pub async fn game_journal(app: AppHandle) -> Res<GameJournalView> {
     let session = app.state::<AppState>().game_journal.clone();
-    session.refresh().await;
-    publish(&app);
+    publish(&app, session.refresh()).await;
     view_now(app).await
 }
 
@@ -114,24 +120,29 @@ pub async fn game_journal_log_in(
     on_code: Channel<SignInCode>,
 ) -> Res<GameJournalView> {
     let session = app.state::<AppState>().game_journal.clone();
-    let result = session
-        .log_in(
-            attempt,
-            server,
-            |code| {
-                if let Err(e) = on_code.send(code) {
-                    tracing::warn!("showing the Game Journal code: {e}");
-                }
-            },
-            |url| {
-                if let Err(e) = open(url) {
-                    tracing::warn!("opening the Game Journal log-in page: {e}");
-                }
-            },
-        )
-        .await;
-    publish(&app);
-    result?;
+    // A log-in belongs to the window: one asked for just before it hid never starts.
+    let visible = app
+        .get_webview_window("main")
+        .is_some_and(|w| w.is_visible().unwrap_or(false));
+    if !visible {
+        session.cancel(attempt);
+        return Err(msg!(gameJournalLogInStopped));
+    }
+    let log_in = session.log_in(
+        attempt,
+        server,
+        |code| {
+            if let Err(e) = on_code.send(code) {
+                tracing::warn!("showing the Game Journal code: {e}");
+            }
+        },
+        |url| {
+            if let Err(e) = open(url) {
+                tracing::warn!("opening the Game Journal log-in page: {e}");
+            }
+        },
+    );
+    publish(&app, log_in).await?;
     view_now(app).await
 }
 
@@ -142,21 +153,19 @@ pub fn game_journal_log_in_cancel(app: AppHandle, attempt: u64) {
     app.state::<AppState>().game_journal.cancel(attempt);
 }
 
-/// The window hid: every log-in stops.
+/// The window hid or the app is quitting: every log-in stops.
 pub fn stop_log_in(app: &AppHandle) {
     app.state::<AppState>().game_journal.stop_all();
 }
 
-/// Quitting: every log-in stops, and a session ended a moment ago gets up to 2 s to be revoked.
-pub fn exit(app: &AppHandle) {
+/// Last at exit: up to 2 s for stopped log-ins and log-outs to end their sessions on the server.
+pub fn drain_on_exit(app: &AppHandle) {
     let session = app.state::<AppState>().game_journal.clone();
-    session.stop_all();
     tauri::async_runtime::block_on(async move {
         _ = tokio::time::timeout(Duration::from_secs(2), session.drain()).await;
     });
 }
 
-/// Opens log-in `attempt`'s approval page again.
 #[tauri::command]
 #[specta::specta]
 pub async fn game_journal_open_page(app: AppHandle, attempt: u64) -> Res<()> {
@@ -166,21 +175,16 @@ pub async fn game_journal_open_page(app: AppHandle, attempt: u64) -> Res<()> {
     }
 }
 
-/// Forgets the log-in here, then ends the session on the server in the background.
 #[tauri::command]
 #[specta::specta]
 pub async fn game_journal_log_out(app: AppHandle) -> Res<()> {
     let session = app.state::<AppState>().game_journal.clone();
-    let result = session.log_out().await;
-    publish(&app);
-    result
+    publish(&app, session.log_out()).await
 }
 
-/// Takes the dot down without logging in again.
 #[tauri::command]
 #[specta::specta]
 pub async fn game_journal_dismiss(app: AppHandle) {
     let session = app.state::<AppState>().game_journal.clone();
-    blocking(move || session.dismiss()).await;
-    publish(&app);
+    publish(&app, blocking(move || session.dismiss())).await;
 }

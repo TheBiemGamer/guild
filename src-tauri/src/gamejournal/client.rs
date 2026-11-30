@@ -186,7 +186,6 @@ impl fmt::Debug for DeviceCode {
     }
 }
 
-/// One answer from `/device/token`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Poll {
     Approved(Token),
@@ -229,7 +228,6 @@ impl Client {
         })
     }
 
-    /// The same server with `token`.
     pub fn with_token(&self, token: Token) -> Self {
         Self {
             token: Some(token),
@@ -259,7 +257,6 @@ impl Client {
         }
     }
 
-    /// A `/api/v1` call with the bearer token; an error answer becomes an `ApiError`.
     async fn v1(&self, method: Method, path: &str) -> Result<reqwest::Response, ApiError> {
         let mut request = self.http.request(method, self.url(path));
         if let Some(token) = &self.token {
@@ -286,7 +283,6 @@ impl Client {
             .map_err(|_| ApiError::BadAnswer)
     }
 
-    /// Ends this token's session on the server.
     pub async fn sign_out(&self) -> Result<(), ApiError> {
         self.v1(Method::DELETE, "/api/v1/session").await.map(drop)
     }

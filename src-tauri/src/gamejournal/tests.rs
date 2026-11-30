@@ -1,7 +1,8 @@
 //! The session lifecycle against a fake credential store and a loopback server.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
+use std::time::Instant;
 
 use super::testing::{after, closed_port, reply, serve};
 use super::*;
@@ -13,6 +14,9 @@ struct Fake {
     locked: AtomicBool,
     /// It reads but refuses writes.
     read_only: AtomicBool,
+    /// A save waits here, as behind a keyring unlock prompt: the first barrier says it arrived, the second lets it
+    /// go on.
+    gate: Mutex<Option<Arc<(Barrier, Barrier)>>>,
 }
 
 impl CredentialStore for Fake {
@@ -24,6 +28,11 @@ impl CredentialStore for Fake {
     }
 
     fn save(&self, value: Option<&str>) -> Result<(), Msg> {
+        let gate = self.gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.0.wait();
+            gate.1.wait();
+        }
         if self.locked.load(Ordering::SeqCst) || self.read_only.load(Ordering::SeqCst) {
             return Err(msg!(secretService, detail = "locked"));
         }
@@ -125,6 +134,7 @@ fn a_log_in_stores_the_credential_with_its_origin_and_opens_guilds_own_page() {
         |url| opened.lock().unwrap().push(url.to_string()),
     ))
     .unwrap();
+    tauri::async_runtime::block_on(session.refresh());
     server.join().unwrap();
     assert_eq!(stored(&session), pair(&origin, "tok-1"));
     assert_eq!(session.server().unwrap(), origin);
@@ -544,4 +554,139 @@ fn the_keyring_round_trips_and_forgets() {
     assert_eq!(session.credential().unwrap(), Some(good));
     session.take().unwrap();
     assert_eq!(session.credential().unwrap(), None);
+}
+
+fn gate(session: &Session<Fake>) -> Arc<(Barrier, Barrier)> {
+    let gate = Arc::new((Barrier::new(2), Barrier::new(2)));
+    *session.store.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    gate
+}
+
+#[test]
+fn a_cancel_during_a_slow_keyring_write_still_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = session(&dir);
+    let id = session.reserve();
+    session.begin(id, None).unwrap();
+    session.set_dot(true);
+    let gate = gate(&session);
+    let committing = {
+        let session = Arc::clone(&session);
+        std::thread::spawn(move || {
+            session.commit(id, &Credential::new(DEFAULT_SERVER, Token::new("t".into())))
+        })
+    };
+    gate.0.wait();
+    session.cancel(id);
+    gate.1.wait();
+    assert_eq!(committing.join().unwrap(), Ok(false));
+    assert_eq!(stored(&session), None);
+    assert!(session.attention(), "a stopped log-in leaves the dot alone");
+}
+
+#[test]
+fn a_losing_attempt_never_saves_its_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = session(&dir);
+    let (older, newer) = (session.reserve(), session.reserve());
+    session
+        .begin(newer, Some("https://one.example.org"))
+        .unwrap();
+    assert_eq!(
+        session.begin(older, Some("https://two.example.org")),
+        Err(msg!(gameJournalLogInStopped))
+    );
+    assert_eq!(session.server().unwrap(), "https://one.example.org");
+}
+
+#[test]
+fn a_stop_during_the_poll_wait_ends_it_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = session(&dir);
+    // Only the code: a poll would find no answer.
+    let (origin, server) = serve(vec![code_answer()]);
+    let id = session.reserve();
+    let stopper = Arc::clone(&session);
+    let started = Instant::now();
+    let result = tauri::async_runtime::block_on(session.log_in(
+        id,
+        Some(origin),
+        |_| {},
+        move |_| {
+            let stopper = Arc::clone(&stopper);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                stopper.cancel(id);
+            });
+        },
+    ));
+    assert_eq!(result, Err(msg!(gameJournalLogInStopped)));
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "the 1 s wait was cut short"
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn draining_waits_for_a_stopped_poll_to_revoke_its_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = session(&dir);
+    let (asked_tx, asked_rx) = std::sync::mpsc::channel();
+    let revoked = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&revoked);
+    let (origin, server) = serve(vec![
+        code_answer().into(),
+        after(
+            move || {
+                asked_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+            },
+            token_answer("tok-exit"),
+        ),
+        after(move || seen.store(true, Ordering::SeqCst), no_content()),
+    ]);
+    let id = session.reserve();
+    tauri::async_runtime::block_on(async {
+        let (result, ()) = tokio::join!(session.log_in(id, Some(origin), |_| {}, |_| {}), async {
+            let rx = asked_rx;
+            tauri::async_runtime::spawn_blocking(move || rx.recv().unwrap())
+                .await
+                .unwrap();
+            session.stop_all();
+            session.drain().await;
+            assert!(revoked.load(Ordering::SeqCst));
+        });
+        assert_eq!(result, Err(msg!(gameJournalLogInStopped)));
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn draining_waits_for_a_log_out_held_by_the_keyring() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = session(&dir);
+    logged_in(
+        &session,
+        &format!("http://127.0.0.1:{}", closed_port()),
+        "tok",
+    );
+    let gate = gate(&session);
+    let out = {
+        let session = Arc::clone(&session);
+        tauri::async_runtime::spawn(async move { session.log_out().await })
+    };
+    gate.0.wait();
+    tauri::async_runtime::block_on(async {
+        let early = tokio::time::timeout(Duration::from_millis(100), session.drain()).await;
+        assert!(early.is_err(), "the log-out is still running");
+    });
+    gate.1.wait();
+    tauri::async_runtime::block_on(async {
+        out.await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), session.drain())
+            .await
+            .unwrap();
+    });
+    assert_eq!(stored(&session), None);
 }

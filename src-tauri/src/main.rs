@@ -94,9 +94,10 @@ fn main() {
         .expect("the launcher window could not start")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
-                commands::gamejournal::exit(app);
+                commands::gamejournal::stop_log_in(app);
                 commands::game::stop_queue_on_exit(app);
                 commands::library::end_session_on_exit(app);
+                commands::gamejournal::drain_on_exit(app);
             }
         });
 }

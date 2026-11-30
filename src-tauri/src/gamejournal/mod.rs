@@ -179,7 +179,7 @@ pub struct Session<S> {
     attention: AtomicBool,
     /// A 401 for this generation whose keyring deletion failed; retried on the next refresh or Log out.
     latched: Mutex<Option<(u64, Msg)>>,
-    /// Revocations still running in the background, for a bounded wait at exit.
+    /// Work that may still end a session on the server (`Hold`), for a bounded wait at exit.
     late: AtomicUsize,
     drained: tokio::sync::Notify,
 }
@@ -210,7 +210,7 @@ impl<S: CredentialStore> Session<S> {
         self.life.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Raises the generation; call with `life` held.
+    /// Call with `life` held.
     fn bump(&self, life: &mut u64) {
         *life += 1;
         self.generation.store(*life, Ordering::SeqCst);
@@ -266,13 +266,11 @@ impl<S: CredentialStore> Session<S> {
         }
     }
 
-    /// Takes the dot down without logging in.
     pub fn dismiss(&self) {
         let _life = self.life();
         self.set_dot(false);
     }
 
-    /// The server address shown while logged out.
     pub fn server(&self) -> Result<String, Msg> {
         server(&self.conn()?)
     }
@@ -319,8 +317,6 @@ impl<S: CredentialStore> Session<S> {
             Some(input) => client::server_origin(input)?,
             None => DEFAULT_SERVER.to_string(),
         };
-        let stored = (origin != DEFAULT_SERVER).then_some(origin.as_str());
-        db::set_setting(&self.conn()?, &server_key(), stored)?;
         let mut current = self.active.load(Ordering::SeqCst);
         loop {
             if current > id {
@@ -340,12 +336,21 @@ impl<S: CredentialStore> Session<S> {
                 .compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst);
             return Err(stopped());
         }
-        // An older attempt that was running stops at its next check.
+        // Saved only once this attempt won, so a losing one never leaves its address behind.
+        let stored = (origin != DEFAULT_SERVER).then_some(origin.as_str());
+        if let Err(e) = self
+            .conn()
+            .and_then(|conn| db::set_setting(&conn, &server_key(), stored).map_err(Msg::from))
+        {
+            _ = self
+                .active
+                .compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst);
+            return Err(e);
+        }
         self.stop.notify_waiters();
         Ok(origin)
     }
 
-    /// The running attempt's approval page.
     pub fn page(&self, id: u64) -> Option<String> {
         let page = self.page.lock().unwrap_or_else(|e| e.into_inner());
         page.as_ref()
@@ -365,12 +370,20 @@ impl<S: CredentialStore> Session<S> {
             return Ok(false);
         }
         self.store.save(Some(&credential.to_json()))?;
+        // A keyring unlock prompt can hold `save` for a while; a stop meanwhile still wins.
+        if self.floor.load(Ordering::SeqCst) > id {
+            if let Err(e) = self.store.save(None) {
+                tracing::warn!("forgetting a stopped Game Journal log-in: {e}");
+                self.bump(&mut life);
+            }
+            return Ok(false);
+        }
         self.bump(&mut life);
         self.set_dot(false);
         Ok(true)
     }
 
-    /// Removes the cached avatars but `keep`. Call with `life` held.
+    /// Call with `life` held.
     fn clear_avatars(&self, keep: Option<&Path>) {
         for entry in fs_err::read_dir(&self.avatars)
             .into_iter()
@@ -383,7 +396,7 @@ impl<S: CredentialStore> Session<S> {
         }
     }
 
-    /// Forgets the profile and its avatar. Call with `life` held.
+    /// Call with `life` held.
     fn clear_profile(&self) {
         self.clear_avatars(None);
         let cleared = self
@@ -428,7 +441,6 @@ impl<S: CredentialStore> Session<S> {
         Ok(true)
     }
 
-    /// The cached profile, if it was read with `credential`.
     pub fn profile(&self, credential: &Credential) -> Option<Me> {
         let json = db::setting(&self.conn().ok()?, &profile_key()).ok()??;
         let profile: Profile = serde_json::from_str(&json).ok()?;
@@ -486,7 +498,6 @@ impl<S: CredentialStore> Session<S> {
             .expect("Game Journal work panicked")
     }
 
-    /// Resolves once attempt `id` is no longer the running one.
     async fn stopped(&self, id: u64) {
         loop {
             let notified = self.stop.notified();
@@ -507,19 +518,21 @@ impl<S: CredentialStore> Session<S> {
         }
     }
 
-    /// Runs `work` in the background, counted for `drain`.
-    fn late(self: &Arc<Self>, work: impl Future<Output = ()> + Send + 'static) {
+    /// Counts work that may still end a session on the server, until dropped (`drain`).
+    fn hold(self: &Arc<Self>) -> Hold<S> {
         self.late.fetch_add(1, Ordering::SeqCst);
-        let this = Arc::clone(self);
+        Hold(Arc::clone(self))
+    }
+
+    fn late(self: &Arc<Self>, work: impl Future<Output = ()> + Send + 'static) {
+        let hold = self.hold();
         tauri::async_runtime::spawn(async move {
             work.await;
-            if this.late.fetch_sub(1, Ordering::SeqCst) == 1 {
-                this.drained.notify_waiters();
-            }
+            drop(hold);
         });
     }
 
-    /// Waits until the background revocations are done.
+    /// Waits for running attempts, commits, log-outs and their revocations; bounded by the caller at exit.
     pub async fn drain(&self) {
         loop {
             let notified = self.drained.notified();
@@ -569,7 +582,9 @@ impl<S: CredentialStore> Session<S> {
             .active
             .compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst);
         result?;
-        self.refresh().await;
+        // The outcome shows at once; the profile follows (`refresh` coalesces with the UI's own ask).
+        let this = Arc::clone(self);
+        tauri::async_runtime::spawn(async move { this.refresh().await });
         Ok(())
     }
 
@@ -580,6 +595,7 @@ impl<S: CredentialStore> Session<S> {
         on_code: impl FnOnce(SignInCode),
         open: impl Fn(&str),
     ) -> Result<(), Msg> {
+        let _hold = self.hold();
         let stopped = || msg!(gameJournalLogInStopped);
         let client = Client::new(origin, None)?;
         let code = tokio::select! {
@@ -588,9 +604,12 @@ impl<S: CredentialStore> Session<S> {
         };
         let started = tokio::time::Instant::now();
         let page = client.device_page(&code.user_code);
-        *self.page.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, page.clone()));
-        if !self.alive(id) {
-            return Err(stopped());
+        {
+            let mut slot = self.page.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.alive(id) {
+                return Err(stopped());
+            }
+            *slot = Some((id, page.clone()));
         }
         on_code(SignInCode {
             user_code: auth::format_user_code(&code.user_code),
@@ -684,6 +703,7 @@ impl<S: CredentialStore> Session<S> {
 
     /// Forgets the log-in here first, then ends the session on the server in the background.
     pub async fn log_out(self: &Arc<Self>) -> Result<(), Msg> {
+        let _hold = self.hold();
         if let Some(credential) = self.run(Self::take).await? {
             match Client::new(&credential.origin, Some(credential.token)) {
                 Ok(client) => self.late(async move { end_session(&client).await }),
@@ -691,6 +711,16 @@ impl<S: CredentialStore> Session<S> {
             }
         }
         Ok(())
+    }
+}
+
+struct Hold<S: CredentialStore>(Arc<Session<S>>);
+
+impl<S: CredentialStore> Drop for Hold<S> {
+    fn drop(&mut self) {
+        if self.0.late.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.drained.notify_waiters();
+        }
     }
 }
 

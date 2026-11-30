@@ -21,7 +21,6 @@ pub fn reply(status: &str, headers: &str, body: &str) -> String {
     )
 }
 
-/// `text`, sent once `before` has run.
 pub fn after(before: impl FnOnce() + Send + 'static, text: String) -> Answer {
     Answer {
         text,
@@ -86,7 +85,6 @@ pub fn serve<A: Into<Answer>>(answers: Vec<A>) -> (String, std::thread::JoinHand
     (origin, handle)
 }
 
-/// A local port nothing listens on.
 pub fn closed_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()

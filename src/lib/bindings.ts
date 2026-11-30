@@ -265,11 +265,8 @@ export const commands = {
 	gameJournalLogIn: (attempt: number, server: string | null, onCode: Channel<SignInCode>) => __TAURI_INVOKE<GameJournalView>("game_journal_log_in", { attempt, server, onCode }),
 	/**  Stops log-in `attempt`, running or queued. Never waits. */
 	gameJournalLogInCancel: (attempt: number) => __TAURI_INVOKE<void>("game_journal_log_in_cancel", { attempt }),
-	/**  Opens log-in `attempt`'s approval page again. */
 	gameJournalOpenPage: (attempt: number) => __TAURI_INVOKE<null>("game_journal_open_page", { attempt }),
-	/**  Forgets the log-in here, then ends the session on the server in the background. */
 	gameJournalLogOut: () => __TAURI_INVOKE<null>("game_journal_log_out"),
-	/**  Takes the dot down without logging in again. */
 	gameJournalDismiss: () => __TAURI_INVOKE<void>("game_journal_dismiss"),
 	/**  Opens an installed game's folder in File Explorer. */
 	openFolder: (key: string) => __TAURI_INVOKE<null>("open_folder", { key }),

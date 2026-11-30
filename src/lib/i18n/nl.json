@@ -67,7 +67,6 @@
   "msg.gameJournalLoggedOut": "Uitgelogd bij Game Journal.",
   "msg.gameJournalBusy": "Game Journal is druk. Probeer het later opnieuw.",
   "msg.gameJournalBusyFor": "Game Journal is druk. Probeer het over {seconds} s opnieuw.",
-  "msg.gameJournalLoggingIn": "Annuleer het inloggen voordat je de server wijzigt.",
   "msg.gameJournalNotFound": "Game Journal kent dit niet.",
   "msg.gameJournalRefused": "Game Journal heeft dit niet geaccepteerd.",
   "msg.gameJournalConflict": "Dit is ook in Game Journal gewijzigd.",
