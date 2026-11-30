@@ -441,9 +441,6 @@ pub(crate) fn fill_twins(app: AppHandle) {
                 }
             }
         }
-        // The status sync held its pushes while cards could still merge.
-        drop(_running);
-        state.game_journal.wake_statuses();
     });
 }
 

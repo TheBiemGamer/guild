@@ -239,12 +239,9 @@ async fn sync_statuses(app: &AppHandle) {
     if blocking(move || session.known_logged_out()).await {
         return;
     }
-    let (cards, push) = {
+    let cards: Vec<Card> = {
         let s = state.lock();
-        // Until the twin lookups have answered, cards may not be merged yet: pushing them would split another PC's.
-        let push = !s.twins_running;
-        let cards: Vec<Card> = s
-            .entries
+        s.entries
             .iter()
             .map(|e| Card {
                 key: e.key.clone(),
@@ -256,11 +253,10 @@ async fn sync_statuses(app: &AppHandle) {
                     .find(|g| g.provider == ProviderKind::Epic)
                     .and_then(|g| g.art.cover.url.clone()),
             })
-            .collect();
-        (cards, push)
+            .collect()
     };
     let session = state.game_journal.clone();
-    if publish(app, session.sync_statuses(cards, push)).await > 0 {
+    if publish(app, session.sync_statuses(cards)).await > 0 {
         let app = app.clone();
         let reread = blocking(move || super::lists::reread(&app.state::<AppState>())).await;
         if let Err(e) = reread {

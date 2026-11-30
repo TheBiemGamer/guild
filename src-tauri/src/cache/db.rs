@@ -102,7 +102,8 @@ const STEPS: &[&str] = &[
     // 7: Game Journal status sync, per account (`scope`: the build, the server and the user id;
     // `gamejournal::statuses`). Per card: the copy keys Game Journal last took as that card (NULL until it did), its
     // status there, the observation it last acknowledged, and one an adopted status replaced before it went up. Per
-    // game: Game Journal's status and copy keys from its feed and answers, `seq` counting the order they came in.
+    // game: Game Journal's status and copy keys from its feed and answers. Per copy key: the account the status shown
+    // here came from, when sync wrote it, so it is never sent to another account.
     "CREATE TABLE gj_status_sync (
         scope TEXT NOT NULL,
         card TEXT NOT NULL,
@@ -121,10 +122,14 @@ const STEPS: &[&str] = &[
         key TEXT NOT NULL,
         status TEXT NOT NULL,
         at_ms INTEGER NOT NULL,
-        seq INTEGER NOT NULL,
         PRIMARY KEY (scope, game_id, key)
     );
-    CREATE INDEX gj_status_remote_seq ON gj_status_remote (scope, seq);",
+    CREATE TABLE gj_status_origin (
+        key TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        status TEXT NOT NULL,
+        at INTEGER NOT NULL
+    );",
 ];
 
 /// Opens the database and brings its schema up to date. Every connection goes through here.
@@ -1344,7 +1349,7 @@ mod tests {
         assert_eq!(setting(&conn, "sort").unwrap().as_deref(), Some("title"));
         assert_eq!(
             columns(&conn, "gj_status_remote"),
-            ["scope", "game_id", "key", "status", "at_ms", "seq"]
+            ["scope", "game_id", "key", "status", "at_ms"]
         );
         let empty: i64 = conn
             .query_row("SELECT count(*) FROM gj_status_sync", [], |r| r.get(0))

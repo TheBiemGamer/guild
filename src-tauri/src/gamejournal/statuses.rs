@@ -5,6 +5,10 @@
 //! Journal keeps the stored status on a tie and compares milliseconds, so Guild takes its status whenever its time is
 //! not older; Guild's own times are whole seconds, and a status is identified by the time it was first sent.
 //!
+//! Game Journal merges the keys a card sends and never splits on its own: a card leaves a merge only with
+//! `split: true`, which Guild sends only for a merge this PC sent itself (`due`). Statuses written here from one
+//! account are never sent to another (`gj_status_origin`).
+//!
 //! Everything is kept per account (`scope`: the build, the server and the user id). Whatever applies an answer runs
 //! under the session's `life` lock for the generation that sent the request, so nothing lands after a log-out.
 
@@ -205,14 +209,26 @@ fn save_row(conn: &Connection, scope: &str, card: &Card, row: &Row) -> Result<()
     Ok(())
 }
 
-/// `key` was taken into another card on Game Journal: cards that still count it as theirs send their keys again.
-fn unagree(conn: &Connection, scope: &str, card: &str, key: &str) -> Result<(), Error> {
-    conn.execute(
-        "UPDATE gj_status_sync SET keys = NULL
-         WHERE scope = ?1 AND card != ?2 AND keys LIKE ?4
-             AND EXISTS (SELECT 1 FROM json_each(gj_status_sync.keys) WHERE value = ?3)",
-        [scope, card, key, &format!("%{}%", json(&key))],
-    )?;
+/// Takes `keys` out of another card's row: Game Journal holds them with a different card now.
+fn strip(conn: &Connection, scope: &str, card: &str, keys: &[String]) -> Result<(), Error> {
+    let Some(mut row) = row_of(conn, scope, card)? else {
+        return Ok(());
+    };
+    let Some(held) = row.keys.as_mut() else {
+        return Ok(());
+    };
+    held.retain(|k| !keys.contains(k));
+    if held.is_empty() {
+        conn.execute(
+            "DELETE FROM gj_status_sync WHERE scope = ?1 AND card = ?2",
+            [scope, card],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE gj_status_sync SET keys = ?3 WHERE scope = ?1 AND card = ?2",
+            params![scope, card, json(held)],
+        )?;
+    }
     Ok(())
 }
 
@@ -222,13 +238,11 @@ struct Game {
     status: PlayStatus,
     at_ms: i64,
     keys: Vec<String>,
-    /// When this was learned, in order: the game a key was seen on last is where it is now.
-    seq: i64,
 }
 
 fn games(conn: &Connection, scope: &str) -> Result<HashMap<String, Game>, Error> {
     let mut stmt = conn.prepare(
-        "SELECT game_id, key, status, at_ms, seq FROM gj_status_remote WHERE scope = ?1 ORDER BY game_id, key",
+        "SELECT game_id, key, status, at_ms FROM gj_status_remote WHERE scope = ?1 ORDER BY game_id, key",
     )?;
     let rows = stmt.query_map([scope], |r| {
         Ok((
@@ -236,19 +250,17 @@ fn games(conn: &Connection, scope: &str) -> Result<HashMap<String, Game>, Error>
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, i64>(3)?,
-            r.get::<_, i64>(4)?,
         ))
     })?;
     let mut out: HashMap<String, Game> = HashMap::new();
     for row in rows {
-        let (game, key, status, at_ms, seq) = row?;
+        let (game, key, status, at_ms) = row?;
         if let Some(status) = local_status(&status) {
             out.entry(game)
                 .or_insert_with(|| Game {
                     status,
                     at_ms,
                     keys: Vec::new(),
-                    seq,
                 })
                 .keys
                 .push(key);
@@ -270,19 +282,63 @@ fn remember(
         "DELETE FROM gj_status_remote WHERE scope = ?1 AND game_id = ?2",
         [scope, game_id],
     )?;
-    let seq: i64 = conn.query_row(
-        "SELECT coalesce(max(seq), 0) + 1 FROM gj_status_remote WHERE scope = ?1",
-        [scope],
-        |r| r.get(0),
-    )?;
     for key in keys {
         conn.execute(
-            "INSERT OR REPLACE INTO gj_status_remote (scope, game_id, key, status, at_ms, seq)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![scope, game_id, key, status.as_str(), at_ms, seq],
+            "INSERT OR REPLACE INTO gj_status_remote (scope, game_id, key, status, at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![scope, game_id, key, status.as_str(), at_ms],
         )?;
     }
     Ok(())
+}
+
+/// The account each copy key's local status came from, with that status, while it is still the one shown.
+type Origins = HashMap<String, (String, Observation)>;
+
+fn origins(conn: &Connection) -> Result<Origins, Error> {
+    let mut stmt = conn.prepare("SELECT key, scope, status, at FROM gj_status_origin")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
+        ))
+    })?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (key, scope, status, at) = row?;
+        if let Some(status) = local_status(&status) {
+            out.insert(key, (scope, (status, at)));
+        }
+    }
+    Ok(out)
+}
+
+/// Writes a status from Game Journal to the card's copies, noting the account it came from.
+fn write_from(
+    conn: &Connection,
+    scope: &str,
+    card: &Card,
+    (status, at): Observation,
+) -> Result<(), Error> {
+    db::write_status(conn, &card.keys, status, at)?;
+    for key in &card.keys {
+        conn.execute(
+            "INSERT OR REPLACE INTO gj_status_origin (key, scope, status, at) VALUES (?1, ?2, ?3, ?4)",
+            params![key, scope, status.as_str(), at],
+        )?;
+    }
+    Ok(())
+}
+
+/// The card shows a status another account gave it, which this one must not get.
+fn from_other(origins: &Origins, scope: &str, card: &Card, shown: Observation) -> bool {
+    card.keys.iter().any(|k| {
+        origins
+            .get(k)
+            .is_some_and(|(from, seen)| from != scope && *seen == shown)
+    })
 }
 
 fn local_status(name: &str) -> Option<PlayStatus> {
@@ -319,20 +375,6 @@ fn by_key(games: &HashMap<String, Game>) -> HashMap<&str, Vec<&str>> {
     out
 }
 
-/// Where each copy key is on Game Journal now: the game it was seen on last.
-fn homes(games: &HashMap<String, Game>) -> HashMap<&str, &str> {
-    let mut out: HashMap<&str, (&str, i64)> = HashMap::new();
-    for (id, game) in games {
-        for key in &game.keys {
-            let slot = out.entry(key).or_insert((id, game.seq));
-            if game.seq > slot.1 {
-                *slot = (id, game.seq);
-            }
-        }
-    }
-    out.into_iter().map(|(k, (id, _))| (k, id)).collect()
-}
-
 /// Game Journal's newest status among the games holding the card's copies.
 fn newest_game<'a>(
     card: &Card,
@@ -348,34 +390,14 @@ fn newest_game<'a>(
         .map(|(id, g)| (id.as_str(), g))
 }
 
-/// Game Journal holds the card as it is: every copy is on one game now, and no other card's copy is. `residents`
-/// lists each game's keys by `homes`.
-fn grouped(
-    card: &Card,
-    homes: &HashMap<&str, &str>,
-    residents: &HashMap<&str, Vec<&str>>,
-    owners: &HashMap<&str, &str>,
-) -> bool {
-    let Some(&game) = homes.get(card.keys[0].as_str()) else {
-        return false;
-    };
-    card.keys
-        .iter()
-        .all(|k| homes.get(k.as_str()) == Some(&game))
-        && residents[game]
-            .iter()
-            .all(|k| owners.get(k).is_none_or(|&o| o == card.key))
-}
-
-/// The feed contradicts a merge Game Journal acknowledged: the card's copies (but those kept on their own game) are
-/// all known there and no game holds them together.
-fn merge_undone(keys: &[String], separate: &[Separate], homes: &HashMap<&str, &str>) -> bool {
-    let joined: Vec<Option<&&str>> = keys
-        .iter()
-        .filter(|k| !separate.iter().any(|s| &s.key == *k))
-        .map(|k| homes.get(k.as_str()))
-        .collect();
-    joined.len() > 1 && joined.iter().all(Option::is_some) && joined.iter().any(|g| *g != joined[0])
+/// One game on Game Journal already holds every copy of the card (and maybe others: keys never sent stay where they
+/// are).
+fn grouped(card: &Card, games: &HashMap<String, Game>, by_key: &HashMap<&str, Vec<&str>>) -> bool {
+    by_key
+        .get(card.keys[0].as_str())
+        .into_iter()
+        .flatten()
+        .any(|id| card.keys.iter().all(|k| games[*id].keys.contains(k)))
 }
 
 /// Game Journal keeps an Epic cover only from its own CDN.
@@ -397,6 +419,8 @@ struct Item {
     at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     epic_cover: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    split: bool,
 }
 
 /// A card to push: its index in the cards, and the observation sent.
@@ -406,6 +430,9 @@ struct Due {
     /// It is the row's `pending` observation.
     pending: bool,
     epic_cover: Option<String>,
+    split: bool,
+    /// Other cards whose rows still count one of this card's keys; once Game Journal takes this card, they don't.
+    strip: Vec<String>,
 }
 
 fn refusal(scope: &str, card: &Card, (status, at): Observation) -> String {
@@ -456,10 +483,20 @@ impl From<Error> for Stop {
     }
 }
 
-/// The cards Game Journal hasn't got as they are, and how many were held back (asked to wait, or refused).
+/// The cards Game Journal hasn't got as they are, and how many were held back (asked to wait, or refused). A card is a
+/// candidate for its pending observation, a status made or taken here for this account, or new keys; never for a
+/// status another account gave it.
 fn due(memory: &Memory, conn: &Connection, pass: &Pass) -> Result<(Vec<Due>, usize), Error> {
     let statuses = db::lists(conn)?.status;
+    let origins = origins(conn)?;
     let agreed = rows(conn, &pass.scope)?;
+    // Each copy key's rows: the cards this PC last sent (or took) it with.
+    let mut holders: HashMap<&str, Vec<(&str, &Row)>> = HashMap::new();
+    for (card, row) in &agreed {
+        for key in row.keys.iter().flatten() {
+            holders.entry(key).or_default().push((card, row));
+        }
+    }
     let now = Instant::now();
     let mut held = memory.held.lock().unwrap_or_else(|e| e.into_inner());
     held.retain(|_, until| *until > now);
@@ -470,14 +507,29 @@ fn due(memory: &Memory, conn: &Connection, pass: &Pass) -> Result<(Vec<Due>, usi
             continue;
         };
         let row = agreed.get(&card.key);
+        let held_by = |test: &dyn Fn(&str, &Row) -> bool| {
+            card.keys.iter().any(|k| {
+                holders
+                    .get(k.as_str())
+                    .is_some_and(|rs| rs.iter().any(|(c, r)| test(c, r)))
+            })
+        };
+        // Another card's row still counts one of this card's keys: the keys changed since.
+        let regrouped = held_by(&|c, _| c != card.key);
         let (sent, pending) = match row {
-            None => (mine, false),
             Some(Row {
                 pending: Some(p), ..
             }) => (*p, true),
-            Some(r) if mine != (r.status, r.at) => (mine, false),
-            Some(r) if r.keys.as_ref() != Some(&card.keys) => (r.sent.unwrap_or(mine), false),
-            Some(_) => continue,
+            Some(r)
+                if mine == (r.status, r.at)
+                    && r.keys.as_ref() == Some(&card.keys)
+                    && !regrouped =>
+            {
+                continue;
+            }
+            _ if from_other(&origins, &pass.scope, card, mine) => continue,
+            Some(r) if mine == (r.status, r.at) => (r.sent.unwrap_or(mine), false),
+            _ => (mine, false),
         };
         if refused.contains(&refusal(&pass.scope, card, sent))
             || held.contains_key(&(pass.scope.clone(), card.key.clone()))
@@ -485,7 +537,22 @@ fn due(memory: &Memory, conn: &Connection, pass: &Pass) -> Result<(Vec<Due>, usi
             blocked += 1;
             continue;
         }
-        let first = row.is_none_or(|r| r.keys.is_none());
+        // Only a merge this PC sent comes apart: the card's target key was last sent here as another card's copy.
+        // Game Journal then unlinks that key; a key never sent with others keeps its place there.
+        let split = holders
+            .get(card.key.as_str())
+            .is_some_and(|rs| rs.iter().any(|(c, r)| *c != card.key && r.sent.is_some()));
+        let mut strip: Vec<String> = card
+            .keys
+            .iter()
+            .filter_map(|k| holders.get(k.as_str()))
+            .flatten()
+            .filter(|(c, _)| *c != card.key)
+            .map(|(c, _)| c.to_string())
+            .collect();
+        strip.sort_unstable();
+        strip.dedup();
+        let first = row.is_none_or(|r| r.sent.is_none());
         let epic_only = matches!(card.keys.as_slice(), [k] if k.starts_with("epic-"));
         due.push(Due {
             card: i,
@@ -494,6 +561,8 @@ fn due(memory: &Memory, conn: &Connection, pass: &Pass) -> Result<(Vec<Due>, usi
             epic_cover: (first && epic_only)
                 .then(|| card.epic_cover.as_deref().and_then(epic_cover))
                 .flatten(),
+            split,
+            strip,
         });
     }
     Ok((due, blocked))
@@ -602,9 +671,9 @@ impl<S: CredentialStore> Session<S> {
         unreachable!("the loop returns")
     }
 
-    /// One status sync while logged in. `push` false only reads (Guild's grouping isn't settled yet). Quiet: a failure
-    /// is logged and ends the run, and a 401 logs out. Returns how many cards' local status changed.
-    pub async fn sync_statuses(self: &Arc<Self>, cards: Vec<Card>, push: bool) -> usize {
+    /// One status sync while logged in. Quiet: a failure is logged and ends the run, and a 401 logs out. Returns how
+    /// many cards' local status changed.
+    pub async fn sync_statuses(self: &Arc<Self>, cards: Vec<Card>) -> usize {
         let (generation, credential) = self.run(Self::snapshot).await;
         let credential = match credential {
             Ok(Some(c)) => c,
@@ -659,9 +728,6 @@ impl<S: CredentialStore> Session<S> {
                 return 0;
             }
         };
-        if !push {
-            return adopted;
-        }
         let mut pushed = Pushed::default();
         let result = self.push(&pass, &client, &mut pushed).await;
         if pushed.refused > 0 {
@@ -772,9 +838,17 @@ impl<S: CredentialStore> Session<S> {
                 .await?
         };
         pushed.left += blocked;
-        let mut due = due.into_iter().peekable();
-        while due.peek().is_some() {
-            let batch: Vec<Due> = due.by_ref().take(BATCH).collect();
+        // Splits go first, in batches of their own: Game Journal can fail a card that sends a key alone right after
+        // the same batch split it off.
+        let (splits, rest): (Vec<Due>, Vec<Due>) = due.into_iter().partition(|d| d.split);
+        let mut batches: Vec<Vec<Due>> = Vec::new();
+        for group in [splits, rest] {
+            let mut group = group.into_iter().peekable();
+            while group.peek().is_some() {
+                batches.push(group.by_ref().take(BATCH).collect());
+            }
+        }
+        for batch in batches {
             let items: Vec<Item> = batch
                 .iter()
                 .map(|d| Item {
@@ -782,6 +856,7 @@ impl<S: CredentialStore> Session<S> {
                     status: d.sent.0.as_str().to_ascii_uppercase(),
                     at: iso(d.sent.1),
                     epic_cover: d.epic_cover.clone(),
+                    split: d.split,
                 })
                 .collect();
             let results = loop {
@@ -870,16 +945,12 @@ impl<S: CredentialStore> Session<S> {
             };
             let winner = (status, at_ms.div_euclid(1000));
             if winner != due.sent && !due.pending && local(&statuses, card) == Some(due.sent) {
-                db::write_status(tx, &card.keys, winner.0, winner.1)?;
+                write_from(tx, &pass.scope, card, winner)?;
                 out.changed += 1;
             }
             let before = row_of(tx, &pass.scope, &card.key)?;
-            let moved: Vec<&String> = match before.as_ref().and_then(|b| b.keys.as_ref()) {
-                Some(old) => card.keys.iter().filter(|k| !old.contains(k)).collect(),
-                None => card.keys.iter().collect(),
-            };
-            for key in moved {
-                unagree(tx, &pass.scope, &card.key, key)?;
+            for other in &due.strip {
+                strip(tx, &pass.scope, other, &card.keys)?;
             }
             remember(
                 tx,
@@ -939,64 +1010,50 @@ fn store(tx: &Transaction, scope: &str, fresh: bool, page: StatusPage) -> Result
 }
 
 /// Gives each card Game Journal's newest status for its copies where that isn't older than the local one (a tie goes
-/// to Game Journal, as on the server), keeping a local observation it replaces before that went up. Also drops
-/// acknowledged merges the feed no longer shows. Returns how many cards changed.
+/// to Game Journal, as on the server). A local observation it replaces before that went up is kept as `pending` when
+/// the status came from the card's own game; one from a game the card's key was kept apart on (`separate`) isn't, so
+/// such an observation never reaches Game Journal's history. Returns how many cards changed.
 fn adopt(tx: &Transaction, pass: &Pass) -> Result<usize, Error> {
     let games = games(tx, &pass.scope)?;
     let by_key = by_key(&games);
-    let homes = homes(&games);
-    let mut residents: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (key, game) in &homes {
-        residents.entry(game).or_default().push(key);
-    }
     let agreed = rows(tx, &pass.scope)?;
     let statuses = db::lists(tx)?.status;
-    let owners: HashMap<&str, &str> = pass
-        .cards
-        .iter()
-        .flat_map(|c| c.keys.iter().map(|k| (k.as_str(), c.key.as_str())))
-        .collect();
+    let origins = origins(tx)?;
     let mut adopted = 0;
     for card in &pass.cards {
-        let before = agreed.get(&card.key);
-        let mut row = before.cloned();
-        if let Some(r) = row.as_mut()
-            && r.keys
-                .as_ref()
-                .is_some_and(|k| merge_undone(k, &r.separate, &homes))
-        {
-            r.keys = None;
-        }
+        let Some((game_id, game)) = newest_game(card, &games, &by_key) else {
+            continue;
+        };
         let mine = local(&statuses, card);
-        if let Some((game_id, game)) = newest_game(card, &games, &by_key)
-            && mine.is_none_or(|(_, at)| game.at_ms >= at * 1000)
-        {
-            let theirs = (game.status, game.at_ms.div_euclid(1000));
-            let unsent = mine.filter(|&m| {
-                row.as_ref()
-                    .is_none_or(|r| m != (r.status, r.at) && Some(m) != r.sent)
-            });
-            if mine != Some(theirs) {
-                db::write_status(tx, &card.keys, theirs.0, theirs.1)?;
-                adopted += 1;
-            }
-            let r = row.get_or_insert_with(|| Row {
-                // Not grouped there yet: the next push sends the card's keys.
-                keys: grouped(card, &homes, &residents, &owners).then(|| card.keys.clone()),
-                status: theirs.0,
-                at: theirs.1,
-                sent: None,
-                pending: None,
-                game_id: Some(game_id.to_string()),
-                separate: Vec::new(),
-            });
-            (r.status, r.at) = theirs;
-            r.pending = unsent.filter(|&u| u != theirs).or(r.pending);
+        if mine.is_some_and(|(_, at)| game.at_ms < at * 1000) {
+            continue;
         }
-        if let Some(r) = &row
-            && before != Some(r)
-        {
-            save_row(tx, &pass.scope, card, r)?;
+        let theirs = (game.status, game.at_ms.div_euclid(1000));
+        let before = agreed.get(&card.key);
+        let unsent = mine.filter(|&m| {
+            m != theirs
+                && game.keys.contains(&card.key)
+                && !from_other(&origins, &pass.scope, card, m)
+                && before.is_none_or(|r| m != (r.status, r.at) && Some(m) != r.sent)
+        });
+        if mine != Some(theirs) {
+            write_from(tx, &pass.scope, card, theirs)?;
+            adopted += 1;
+        }
+        let mut row = before.cloned().unwrap_or_else(|| Row {
+            // Not on one game there yet: the next push merges the card's keys.
+            keys: grouped(card, &games, &by_key).then(|| card.keys.clone()),
+            status: theirs.0,
+            at: theirs.1,
+            sent: None,
+            pending: None,
+            game_id: Some(game_id.to_string()),
+            separate: Vec::new(),
+        });
+        (row.status, row.at) = theirs;
+        row.pending = unsent.or(row.pending);
+        if before != Some(&row) {
+            save_row(tx, &pass.scope, card, &row)?;
         }
     }
     Ok(adopted)
