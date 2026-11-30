@@ -189,6 +189,13 @@ pub async fn game_journal_log_out(app: AppHandle) -> Res<()> {
     publish(&app, session.log_out()).await
 }
 
+/// When play statuses last synced, if a sync completed since Guild started; reads neither the keyring nor the server.
+#[tauri::command]
+#[specta::specta]
+pub fn game_journal_synced(app: AppHandle) -> Option<i64> {
+    app.state::<AppState>().game_journal.synced_lately()
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn game_journal_dismiss(app: AppHandle) {
@@ -227,6 +234,11 @@ pub(super) fn start_status_sync(app: &AppHandle) {
 
 async fn sync_statuses(app: &AppHandle) {
     let state = app.state::<AppState>();
+    let session = state.game_journal.clone();
+    // Logged out: no keyring read and no copy of the library.
+    if blocking(move || session.known_logged_out()).await {
+        return;
+    }
     let cards = {
         let s = state.lock();
         s.entries

@@ -197,6 +197,7 @@ fn bindings() -> tauri_specta::Builder<tauri::Wry> {
             commands::gamejournal::game_journal_open_page,
             commands::gamejournal::game_journal_log_out,
             commands::gamejournal::game_journal_dismiss,
+            commands::gamejournal::game_journal_synced,
             commands::game::open_folder,
             commands::game::open_link,
             commands::settings::open_igdb,

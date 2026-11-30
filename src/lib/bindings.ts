@@ -268,6 +268,8 @@ export const commands = {
 	gameJournalOpenPage: (attempt: number) => __TAURI_INVOKE<null>("game_journal_open_page", { attempt }),
 	gameJournalLogOut: () => __TAURI_INVOKE<null>("game_journal_log_out"),
 	gameJournalDismiss: () => __TAURI_INVOKE<void>("game_journal_dismiss"),
+	/**  When play statuses last synced, if a sync completed since Guild started; reads neither the keyring nor the server. */
+	gameJournalSynced: () => __TAURI_INVOKE<number | null>("game_journal_synced"),
 	/**  Opens an installed game's folder in File Explorer. */
 	openFolder: (key: string) => __TAURI_INVOKE<null>("open_folder", { key }),
 	/**  Opens one of the game page's links in the default browser. The URL is built here from the kind. */

@@ -11,7 +11,6 @@ pub mod statuses;
 #[cfg(test)]
 mod testing;
 
-use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -184,10 +183,7 @@ pub struct Session<S> {
     /// Work that may still end a session on the server (`Hold`), for a bounded wait at exit.
     late: AtomicUsize,
     drained: tokio::sync::Notify,
-    /// Asks for a status sync (`wake_statuses`).
-    statuses: tokio::sync::Notify,
-    /// Cards Game Journal asked to wait before sending again (a per-item `rate_limited`), until when.
-    held: Mutex<HashMap<String, std::time::Instant>>,
+    statuses: statuses::Memory,
 }
 
 impl<S: CredentialStore> Session<S> {
@@ -209,8 +205,7 @@ impl<S: CredentialStore> Session<S> {
             latched: Mutex::new(None),
             late: AtomicUsize::new(0),
             drained: tokio::sync::Notify::new(),
-            statuses: tokio::sync::Notify::new(),
-            held: Mutex::new(HashMap::new()),
+            statuses: statuses::Memory::default(),
         }
     }
 

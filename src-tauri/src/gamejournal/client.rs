@@ -216,6 +216,10 @@ pub enum ItemResult {
 #[serde(rename_all = "camelCase")]
 pub struct Taken {
     pub game_id: String,
+    /// The game's status on Game Journal after this item: the one sent, or one that won over it.
+    pub status: String,
+    pub at: String,
+    pub copy_keys: Vec<String>,
     #[serde(default)]
     pub separate: Vec<Separate>,
 }

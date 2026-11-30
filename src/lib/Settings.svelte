@@ -771,7 +771,14 @@
         () => {},
       )
     }
-    const clock = setInterval(() => (now = Date.now()), 30_000)
+    const clock = setInterval(() => {
+      now = Date.now()
+      // A status sync that completed while Settings is open.
+      if (view.gameJournal.loggedIn)
+        commands.gameJournalSynced().then((at) => {
+          if (at !== null && view.gameJournal.loggedIn && at !== view.gameJournal.synced) view.gameJournal = { ...view.gameJournal, synced: at }
+        })
+    }, 30_000)
     return () => {
       clearInterval(clock)
       mounted = false
@@ -1303,7 +1310,7 @@
                                 <small class="account">
                                   {#if journal.account.avatar}<img src={api.url(journal.account.avatar)} width="16" height="16" alt="" />{/if}
                                   {journal.account.displayName} · @{journal.account.username}{#if journalHost}&nbsp;· {journalHost}{/if}{#if journal.synced !== null}&nbsp;·
-                                    {syncedLabel(journal.synced)}{/if}
+                                    {syncedLabel(journal.synced, now / 1000)}{/if}
                                 </small>
                               {/if}
                             </div>

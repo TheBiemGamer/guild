@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::gamejournal::client::Me;
-use crate::gamejournal::testing::{closed_port, reply, serve_on};
+use crate::gamejournal::testing::{Answer, after, closed_port, reply, serve_on};
 use crate::gamejournal::tests::{Test, logged_in, session, unauthorized};
 
 /// 2025-11-24T16:00:00Z.
@@ -39,11 +39,15 @@ fn setup() -> Setup {
 }
 
 impl Setup {
-    /// One sync against these answers; returns the cards taken from Game Journal and the requests.
+    /// One sync against these answers; returns how many cards changed locally, and the requests.
     fn sync(&self, cards: Vec<Card>, answers: Vec<String>) -> (usize, Vec<String>) {
+        self.sync_with(cards, answers.into_iter().map(Answer::from).collect())
+    }
+
+    fn sync_with(&self, cards: Vec<Card>, answers: Vec<Answer>) -> (usize, Vec<String>) {
         let (_, server) = serve_on(self.port, answers);
-        let taken = tauri::async_runtime::block_on(self.session.sync_statuses(cards));
-        (taken, server.join().unwrap())
+        let changed = tauri::async_runtime::block_on(self.session.sync_statuses(cards));
+        (changed, server.join().unwrap())
     }
 
     fn conn(&self) -> Connection {
@@ -51,7 +55,7 @@ impl Setup {
     }
 
     fn set(&self, keys: &[&str], status: PlayStatus, at: i64) {
-        db::set_status(&mut self.conn(), &strings(keys), status, at).unwrap();
+        db::write_status(&self.conn(), &strings(keys), status, at).unwrap();
     }
 
     fn status(&self, key: &str) -> Option<String> {
@@ -59,9 +63,15 @@ impl Setup {
     }
 
     fn row(&self, card: &str) -> Option<Row> {
-        rows(&self.conn(), &format!("http://127.0.0.1:{} u1", self.port))
-            .unwrap()
-            .remove(card)
+        row_of(&self.conn(), &self.scope(), card)
+    }
+
+    fn scope(&self) -> String {
+        format!("http://127.0.0.1:{} u1", self.port)
+    }
+
+    fn synced(&self) -> Option<i64> {
+        self.session.synced_lately()
     }
 }
 
@@ -92,12 +102,13 @@ fn empty_page() -> String {
     page(json!([]), "c1", false)
 }
 
-fn row(game: &str, status: &str, at: i64, keys: &[&str]) -> Value {
-    json!({ "gameId": game, "status": status, "at": iso(at), "copyKeys": keys })
+fn row(game: &str, status: &str, at: &str, keys: &[&str]) -> Value {
+    json!({ "gameId": game, "status": status, "at": at, "copyKeys": keys })
 }
 
-fn taken(game: &str) -> Value {
-    json!({ "gameId": game, "status": "BEATEN", "at": iso(T), "stored": true, "copyKeys": [] })
+/// Game Journal's answer for an item: the game's status after it, and its keys.
+fn ack(game: &str, status: &str, at: &str, keys: &[&str]) -> Value {
+    json!({ "gameId": game, "status": status, "at": at, "stored": true, "copyKeys": keys })
 }
 
 fn results(items: Vec<Value>) -> String {
@@ -114,112 +125,209 @@ fn sent(keys: &[&str], status: &str, at: i64) -> Value {
     json!({ "copyKeys": keys, "status": status, "at": iso(at) })
 }
 
+fn s(at: i64) -> String {
+    iso(at)
+}
+
 #[test]
-fn newest_wins_both_ways_and_a_tie_keeps_the_local_status() {
-    let s = setup();
-    s.set(&["steam-1"], PlayStatus::Beaten, T + 10);
-    s.set(&["steam-2"], PlayStatus::Playing, T);
-    s.set(&["steam-3"], PlayStatus::Playing, T);
+fn newest_wins_both_ways_and_a_tie_goes_to_game_journal() {
+    let t = setup();
+    t.set(&["steam-1"], PlayStatus::Beaten, T + 10);
+    t.set(&["steam-2"], PlayStatus::Playing, T);
+    t.set(&["steam-3"], PlayStatus::Playing, T);
     let cards = || vec![card(&["steam-1"]), card(&["steam-2"]), card(&["steam-3"])];
-    let (taken_down, requests) = s.sync(
+    let (changed, requests) = t.sync(
         cards(),
         vec![
             page(
                 json!([
-                    row("g1", "DROPPED", T, &["steam-1"]),
-                    row("g2", "BEATEN", T + 5, &["steam-2", "epic-Two"]),
-                    row("g3", "DROPPED", T, &["steam-3"]),
+                    row("g1", "DROPPED", &s(T), &["steam-1"]),
+                    row("g2", "BEATEN", &s(T + 5), &["steam-2", "epic-Two"]),
+                    // Stored in the same second as the local edit, so the server keeps it: Guild takes it too.
+                    row("g3", "DROPPED", "2025-11-24T16:00:00.000Z", &["steam-3"]),
                 ]),
                 "c1",
                 false,
             ),
-            results(vec![taken("g1"), taken("g3")]),
+            results(vec![ack("g1", "BEATEN", &s(T + 10), &["steam-1"])]),
         ],
     );
-    assert_eq!(taken_down, 1);
-    assert!(requests[0].starts_with("GET /api/v1/statuses "));
+    assert_eq!(changed, 2);
     assert!(!requests[0].contains("since="));
-    // Game Journal's newer status came down and isn't sent back; the newer local one and the tie go up.
-    assert_eq!(s.status("steam-2"), Some(format!("beaten:{}", T + 5)));
-    assert_eq!(s.status("steam-3"), Some(format!("playing:{T}")));
-    assert_eq!(
-        items(&requests[1]),
-        [
-            sent(&["steam-1"], "BEATEN", T + 10),
-            sent(&["steam-3"], "PLAYING", T)
-        ]
-    );
+    assert_eq!(t.status("steam-2"), Some(format!("beaten:{}", T + 5)));
+    assert_eq!(t.status("steam-3"), Some(format!("dropped:{T}")));
+    // Only the newer local one goes up; what came down isn't sent back.
+    assert_eq!(items(&requests[1]), [sent(&["steam-1"], "BEATEN", T + 10)]);
     assert_eq!(iso(T + 10), "2025-11-24T16:00:10Z");
-    // Nothing changed since: the next sync only reads the feed, from its cursor.
-    let (_, requests) = s.sync(cards(), vec![empty_page()]);
+    // Agreed: the next sync only reads the feed, from its cursor.
+    let (_, requests) = t.sync(cards(), vec![empty_page()]);
     assert_eq!(requests.len(), 1);
     assert!(requests[0].starts_with("GET /api/v1/statuses?since=c1 "));
-    assert!(
-        s.session
-            .statuses_synced(&s.session.credential().unwrap().unwrap())
-            .is_some()
-    );
+    assert!(t.synced().is_some());
 }
 
 #[test]
-fn a_status_clamped_by_the_server_reads_as_older_whole_seconds() {
-    let s = setup();
-    s.set(&["steam-1"], PlayStatus::Beaten, T);
-    // The server's clock stamped Guild's own change a fraction before it.
-    let clamped = json!([{ "gameId": "g1", "status": "PLAYING", "at": "2025-11-24T16:00:00.400Z", "copyKeys": ["steam-1"] }]);
-    let (taken_down, _) = s.sync(
-        vec![card(&["steam-1"])],
-        vec![page(clamped, "c1", false), results(vec![taken("g1")])],
+fn a_clamped_answer_lost_then_retried_ends_in_agreement() {
+    let t = setup();
+    // This PC's clock runs 60 s fast.
+    t.set(&["steam-1"], PlayStatus::Beaten, T + 60);
+    let cards = || vec![card(&["steam-1"])];
+    // The server stores it clamped to its clock, but the answer never arrives.
+    let (_, first) = t.sync(cards(), vec![empty_page(), String::new()]);
+    assert_eq!(t.row("steam-1"), None);
+    assert_eq!(t.synced(), None);
+    let clamped = "2025-11-24T16:00:01.400Z";
+    let (changed, retry) = t.sync(
+        cards(),
+        vec![
+            page(
+                json!([row("g1", "BEATEN", clamped, &["steam-1"])]),
+                "c2",
+                false,
+            ),
+            results(vec![ack("g1", "BEATEN", clamped, &["steam-1"])]),
+        ],
     );
-    assert_eq!(taken_down, 0);
-    assert_eq!(s.status("steam-1"), Some(format!("beaten:{T}")));
+    // The same observation again, so the server takes it as a retry; then Guild takes the server's time.
+    assert_eq!(items(&retry[1]), items(&first[1]));
+    assert_eq!(changed, 1);
+    assert_eq!(t.status("steam-1"), Some(format!("beaten:{}", T + 1)));
+    let agreed = t.row("steam-1").unwrap();
+    assert_eq!((agreed.status, agreed.at), (PlayStatus::Beaten, T + 1));
+    let (_, requests) = t.sync(
+        cards(),
+        vec![page(
+            json!([row("g1", "BEATEN", clamped, &["steam-1"])]),
+            "c3",
+            false,
+        )],
+    );
+    assert_eq!(requests.len(), 1);
+    assert_eq!(t.status("steam-1"), Some(format!("beaten:{}", T + 1)));
 }
 
 #[test]
-fn a_merged_card_then_split_cards_regroup_with_the_last_status() {
-    let s = setup();
-    s.set(&["steam-1", "epic-A"], PlayStatus::Beaten, T);
-    let (_, requests) = s.sync(
+fn a_status_that_won_on_the_server_comes_back_unless_the_card_changed_meanwhile() {
+    let t = setup();
+    t.set(&["steam-1"], PlayStatus::Playing, T);
+    t.set(&["steam-2"], PlayStatus::Playing, T);
+    let cards = || vec![card(&["steam-1"]), card(&["steam-2"])];
+    let db = t.session.db.clone();
+    let answer = results(vec![
+        ack("g1", "DROPPED", &s(T + 50), &["steam-1"]),
+        ack("g2", "DROPPED", &s(T + 50), &["steam-2"]),
+    ]);
+    let (changed, _) = t.sync_with(
+        cards(),
+        vec![
+            empty_page().into(),
+            // The owner sets steam-2 while the answer is on its way.
+            after(
+                move || {
+                    db::write_status(
+                        &db::open(&db).unwrap(),
+                        &strings(&["steam-2"]),
+                        PlayStatus::Beaten,
+                        T + 99,
+                    )
+                    .unwrap()
+                },
+                answer,
+            ),
+        ],
+    );
+    assert_eq!(changed, 1);
+    assert_eq!(t.status("steam-1"), Some(format!("dropped:{}", T + 50)));
+    assert_eq!(t.status("steam-2"), Some(format!("beaten:{}", T + 99)));
+    let (_, requests) = t.sync(
+        cards(),
+        vec![
+            empty_page(),
+            results(vec![ack("g2", "BEATEN", &s(T + 99), &["steam-2"])]),
+        ],
+    );
+    assert_eq!(items(&requests[1]), [sent(&["steam-2"], "BEATEN", T + 99)]);
+}
+
+#[test]
+fn merged_then_split_cards_keep_each_games_status_apart() {
+    let t = setup();
+    t.set(&["steam-1"], PlayStatus::Beaten, T);
+    t.set(&["epic-A"], PlayStatus::Beaten, T);
+    let (_, requests) = t.sync(
+        vec![card(&["steam-1"]), card(&["epic-A"])],
+        vec![
+            empty_page(),
+            results(vec![
+                ack("g1", "BEATEN", &s(T), &["steam-1"]),
+                ack("gA", "BEATEN", &s(T), &["epic-A"]),
+            ]),
+        ],
+    );
+    let mut epic = sent(&["epic-A"], "BEATEN", T);
+    epic["epicCover"] = COVER.into();
+    assert_eq!(items(&requests[1])[1], epic);
+    // The twin is found: one card, sent with both keys and no Epic cover; the Epic card's row goes.
+    let (_, requests) = t.sync(
         vec![card(&["steam-1", "epic-A"])],
-        vec![empty_page(), results(vec![taken("g1")])],
+        vec![
+            empty_page(),
+            results(vec![ack("g1", "BEATEN", &s(T), &["steam-1", "epic-A"])]),
+        ],
     );
-    // A card with Steam targets the Steam game: no Epic cover.
     assert_eq!(
         items(&requests[1]),
         [sent(&["steam-1", "epic-A"], "BEATEN", T)]
     );
-    let (_, requests) = s.sync(vec![card(&["steam-1", "epic-A"])], vec![empty_page()]);
-    assert_eq!(requests.len(), 1);
-    // The twin went: each copy is its own card now, sent with the status it had.
-    let (_, requests) = s.sync(
-        vec![card(&["steam-1"]), card(&["epic-A"])],
-        vec![empty_page(), results(vec![taken("g1"), taken("gA")])],
+    assert_eq!(t.row("epic-A"), None);
+    // Split again: each copy goes up as its own card.
+    let split = || vec![card(&["steam-1"]), card(&["epic-A"])];
+    let (_, requests) = t.sync(
+        split(),
+        vec![
+            empty_page(),
+            results(vec![
+                ack("g1", "BEATEN", &s(T), &["steam-1"]),
+                ack("gA", "BEATEN", &s(T), &["epic-A"]),
+            ]),
+        ],
     );
-    let mut epic = sent(&["epic-A"], "BEATEN", T);
-    epic["epicCover"] = COVER.into();
     assert_eq!(items(&requests[1]), [sent(&["steam-1"], "BEATEN", T), epic]);
-    // An Epic-only card's cover goes only with its first push.
-    s.set(&["epic-A"], PlayStatus::Dropped, T + 60);
-    let (_, requests) = s.sync(
-        vec![card(&["steam-1"]), card(&["epic-A"])],
-        vec![empty_page(), results(vec![taken("gA")])],
+    // A newer status of the Steam game stays off the Epic card, and the Epic game's off the Steam card.
+    let (changed, _) = t.sync(
+        split(),
+        vec![page(
+            json!([row("g1", "DROPPED", &s(T + 10), &["steam-1"])]),
+            "c2",
+            false,
+        )],
     );
-    assert_eq!(items(&requests[1]), [sent(&["epic-A"], "DROPPED", T + 60)]);
+    assert_eq!(changed, 1);
+    assert_eq!(t.status("epic-A"), Some(format!("beaten:{T}")));
+    let (changed, _) = t.sync(
+        split(),
+        vec![page(
+            json!([row("gA", "PLAYING", &s(T + 20), &["epic-A"])]),
+            "c3",
+            false,
+        )],
+    );
+    assert_eq!(changed, 1);
+    assert_eq!(t.status("steam-1"), Some(format!("dropped:{}", T + 10)));
+    assert_eq!(t.status("epic-A"), Some(format!("playing:{}", T + 20)));
 }
 
 #[test]
-fn separate_keys_are_kept_and_their_games_still_count() {
-    let s = setup();
-    s.set(&["steam-1", "epic-A"], PlayStatus::Playing, T);
-    let separate = json!({
-        "gameId": "g1", "status": "PLAYING", "at": iso(T), "stored": true, "copyKeys": ["steam-1"],
-        "separate": [{ "key": "epic-A", "gameId": "gA" }],
-    });
-    s.sync(
+fn separate_keys_are_recorded() {
+    let t = setup();
+    t.set(&["steam-1", "epic-A"], PlayStatus::Playing, T);
+    let mut answer = ack("g1", "PLAYING", &s(T), &["steam-1"]);
+    answer["separate"] = json!([{ "key": "epic-A", "gameId": "gA" }]);
+    t.sync(
         vec![card(&["steam-1", "epic-A"])],
-        vec![empty_page(), results(vec![separate])],
+        vec![empty_page(), results(vec![answer])],
     );
-    let agreed = s.row("steam-1").unwrap();
+    let agreed = t.row("steam-1").unwrap();
     assert_eq!(agreed.game_id.as_deref(), Some("g1"));
     assert_eq!(
         agreed.separate,
@@ -228,104 +336,127 @@ fn separate_keys_are_kept_and_their_games_still_count() {
             game_id: "gA".into()
         }]
     );
-    // The separate game's newer status (here under a key Guild doesn't have) reaches the card.
-    let (taken_down, requests) = s.sync(
+    // The separate game's own newer status still reaches the card through its key.
+    let (changed, requests) = t.sync(
         vec![card(&["steam-1", "epic-A"])],
         vec![page(
-            json!([row("gA", "BEATEN", T + 30, &["epic-Other"])]),
+            json!([row("gA", "BEATEN", &s(T + 30), &["epic-A"])]),
             "c2",
             false,
         )],
     );
-    assert_eq!((taken_down, requests.len()), (1, 1));
-    assert_eq!(s.status("epic-A"), Some(format!("beaten:{}", T + 30)));
-    assert_eq!(s.status("steam-1"), Some(format!("beaten:{}", T + 30)));
+    assert_eq!((changed, requests.len()), (1, 1));
+    assert_eq!(t.status("steam-1"), Some(format!("beaten:{}", T + 30)));
 }
 
 #[test]
-fn an_expired_cursor_reads_the_whole_feed_again() {
-    let s = setup();
-    s.sync(vec![], vec![page(json!([]), "old", false)]);
-    let (taken_down, requests) = s.sync(
+fn a_status_for_a_game_not_in_the_library_yet_waits_for_its_card() {
+    let t = setup();
+    t.sync(
+        vec![],
+        vec![page(
+            json!([row("g7", "BEATEN", &s(T), &["gog-7"])]),
+            "c1",
+            false,
+        )],
+    );
+    // GOG's scan brings the game later; the feed has nothing new by then.
+    let (changed, requests) = t.sync(vec![card(&["gog-7"])], vec![empty_page()]);
+    assert_eq!((changed, requests.len()), (1, 1));
+    assert_eq!(t.status("gog-7"), Some(format!("beaten:{T}")));
+}
+
+#[test]
+fn an_expired_cursor_reads_the_whole_feed_again_once() {
+    let t = setup();
+    let gone = || {
+        reply(
+            "410 Gone",
+            "",
+            r#"{"error":{"code":"cursor_expired","message":"x"}}"#,
+        )
+    };
+    t.sync(vec![], vec![page(json!([]), "old", false)]);
+    let (changed, requests) = t.sync(
         vec![card(&["gog-7"])],
         vec![
-            reply(
-                "410 Gone",
-                "",
-                r#"{"error":{"code":"cursor_expired","message":"x"}}"#,
-            ),
-            page(json!([row("g7", "BEATEN", T, &["gog-7"])]), "p1", true),
+            gone(),
+            page(json!([row("g7", "BEATEN", &s(T), &["gog-7"])]), "p1", true),
             page(json!([]), "fresh", false),
         ],
     );
-    assert_eq!(taken_down, 1);
+    assert_eq!(changed, 1);
     assert!(requests[0].starts_with("GET /api/v1/statuses?since=old "));
     assert!(requests[1].starts_with("GET /api/v1/statuses "));
     assert!(requests[2].starts_with("GET /api/v1/statuses?since=p1 "));
-    let (_, requests) = s.sync(vec![card(&["gog-7"])], vec![empty_page()]);
-    assert!(requests[0].starts_with("GET /api/v1/statuses?since=fresh "));
+    let (_, requests) = t.sync(
+        vec![card(&["gog-7"])],
+        vec![gone(), page(json!([]), "p2", true), gone()],
+    );
+    // A second 410 in one sync ends it.
+    assert_eq!(requests.len(), 3);
+    let (_, requests) = t.sync(vec![card(&["gog-7"])], vec![empty_page()]);
+    assert!(requests[0].starts_with("GET /api/v1/statuses?since=p2 "));
 }
 
 #[test]
 fn games_added_in_guild_are_never_sent() {
-    let s = setup();
-    s.set(&["custom-abc"], PlayStatus::Beaten, T);
-    let (_, requests) = s.sync(
+    let t = setup();
+    t.set(&["custom-abc"], PlayStatus::Beaten, T);
+    let (_, requests) = t.sync(
         vec![card(&["custom-abc"])],
         vec![page(
-            json!([row("g1", "DROPPED", T + 9, &["custom-abc"])]),
+            json!([row("g1", "DROPPED", &s(T + 9), &["custom-abc"])]),
             "c1",
             false,
         )],
     );
     assert_eq!(requests.len(), 1);
-    assert_eq!(s.status("custom-abc"), Some(format!("beaten:{T}")));
+    assert_eq!(t.status("custom-abc"), Some(format!("beaten:{T}")));
 }
 
 #[test]
 fn offline_then_a_later_sync_pushes() {
-    let s = setup();
-    s.set(&["steam-1"], PlayStatus::Playing, T);
+    let t = setup();
+    t.set(&["steam-1"], PlayStatus::Playing, T);
     // Nothing listens on the port yet.
-    let offline = tauri::async_runtime::block_on(s.session.sync_statuses(vec![card(&["steam-1"])]));
+    let offline = tauri::async_runtime::block_on(t.session.sync_statuses(vec![card(&["steam-1"])]));
     assert_eq!(offline, 0);
-    assert_eq!(s.row("steam-1"), None);
-    assert!(s.session.credential().unwrap().is_some());
-    let (_, requests) = s.sync(
+    assert_eq!(t.row("steam-1"), None);
+    assert!(t.session.credential().unwrap().is_some());
+    let (_, requests) = t.sync(
         vec![card(&["steam-1"])],
-        vec![empty_page(), results(vec![taken("g1")])],
+        vec![
+            empty_page(),
+            results(vec![ack("g1", "PLAYING", &s(T), &["steam-1"])]),
+        ],
     );
     assert_eq!(items(&requests[1]), [sent(&["steam-1"], "PLAYING", T)]);
 }
 
 #[test]
 fn batches_hold_at_most_500_cards() {
-    let s = setup();
+    let t = setup();
     let keys: Vec<String> = (1..=501).map(|i| format!("steam-{i}")).collect();
     {
-        let mut conn = s.conn();
+        let conn = t.conn();
         for key in &keys {
-            db::set_status(&mut conn, std::slice::from_ref(key), PlayStatus::Backlog, T).unwrap();
+            db::write_status(&conn, std::slice::from_ref(key), PlayStatus::Backlog, T).unwrap();
         }
     }
     let cards: Vec<Card> = keys.iter().map(|k| card(&[k])).collect();
-    let (_, requests) = s.sync(
-        cards,
-        vec![
-            empty_page(),
-            results(vec![taken("g"); 500]),
-            results(vec![taken("g")]),
-        ],
-    );
+    let acked = |n| results(vec![ack("g", "BACKLOG", &s(T), &[]); n]);
+    let (changed, requests) = t.sync(cards, vec![empty_page(), acked(500), acked(1)]);
+    assert_eq!(changed, 0);
     assert_eq!(items(&requests[1]).len(), 500);
     assert_eq!(items(&requests[2]), [sent(&["steam-501"], "BACKLOG", T)]);
 }
 
 #[test]
 fn rate_limits_wait() {
-    let s = setup();
-    s.set(&["steam-1"], PlayStatus::Playing, T);
-    s.set(&["steam-2"], PlayStatus::Playing, T);
+    let t = setup();
+    t.set(&["steam-1"], PlayStatus::Playing, T);
+    t.set(&["steam-2"], PlayStatus::Playing, T);
     let cards = || vec![card(&["steam-1"]), card(&["steam-2"])];
     let busy = reply(
         "429 Too Many Requests",
@@ -336,48 +467,90 @@ fn rate_limits_wait() {
         "code": "rate_limited", "reason": "new_games_per_day", "message": "x", "retryAfter": 3600,
     }});
     let started = Instant::now();
-    let (_, requests) = s.sync(
+    let (_, requests) = t.sync(
         cards(),
-        vec![empty_page(), busy, results(vec![taken("g1"), new_games])],
+        vec![
+            empty_page(),
+            busy,
+            results(vec![ack("g1", "PLAYING", &s(T), &["steam-1"]), new_games]),
+        ],
     );
     assert!(started.elapsed() >= Duration::from_secs(1));
     assert_eq!(items(&requests[1]), items(&requests[2]));
-    // The card Game Journal asked to wait for an hour isn't sent meanwhile.
-    let (_, requests) = s.sync(cards(), vec![empty_page()]);
+    // The card Game Journal asked to wait for an hour isn't sent meanwhile, and the sync isn't complete.
+    let (_, requests) = t.sync(cards(), vec![empty_page()]);
     assert_eq!(requests.len(), 1);
-    assert_eq!(s.row("steam-2"), None);
+    assert_eq!(t.row("steam-2"), None);
+    assert_eq!(t.synced(), None);
 }
 
 #[test]
-fn a_refused_card_waits_until_it_changes() {
-    let s = setup();
-    s.set(&["steam-1"], PlayStatus::Playing, T);
+fn a_refused_card_is_not_agreed_and_waits_until_it_changes() {
+    let t = setup();
+    t.set(&["steam-1"], PlayStatus::Playing, T);
     let refused = json!({ "error": { "code": "invalid_input", "message": "x" } });
-    s.sync(
+    t.sync(
         vec![card(&["steam-1"])],
         vec![empty_page(), results(vec![refused])],
     );
-    let (_, requests) = s.sync(vec![card(&["steam-1"])], vec![empty_page()]);
+    assert_eq!(t.row("steam-1"), None);
+    let (_, requests) = t.sync(vec![card(&["steam-1"])], vec![empty_page()]);
     assert_eq!(requests.len(), 1);
-    s.set(&["steam-1"], PlayStatus::Beaten, T + 1);
-    let (_, requests) = s.sync(
+    t.set(&["steam-1"], PlayStatus::Beaten, T + 1);
+    let (_, requests) = t.sync(
         vec![card(&["steam-1"])],
-        vec![empty_page(), results(vec![taken("g1")])],
+        vec![
+            empty_page(),
+            results(vec![ack("g1", "BEATEN", &s(T + 1), &["steam-1"])]),
+        ],
     );
     assert_eq!(items(&requests[1]), [sent(&["steam-1"], "BEATEN", T + 1)]);
 }
 
 #[test]
 fn a_401_logs_out_and_stops() {
-    let s = setup();
-    s.set(&["steam-1"], PlayStatus::Playing, T);
-    let (_, requests) = s.sync(vec![card(&["steam-1"])], vec![unauthorized()]);
+    let t = setup();
+    t.set(&["steam-1"], PlayStatus::Playing, T);
+    let (_, requests) = t.sync(vec![card(&["steam-1"])], vec![unauthorized()]);
     assert_eq!(requests.len(), 1);
-    assert!(s.session.credential().unwrap().is_none());
-    assert!(s.session.attention());
-    // Logged out: a sync sends nothing.
-    let taken = tauri::async_runtime::block_on(s.session.sync_statuses(vec![card(&["steam-1"])]));
-    assert_eq!(taken, 0);
+    assert!(t.session.credential().unwrap().is_none());
+    assert!(t.session.attention());
+    assert!(t.session.known_logged_out());
+}
+
+#[test]
+fn an_answer_after_a_log_out_changes_nothing() {
+    let t = setup();
+    t.set(&["steam-1"], PlayStatus::Playing, T);
+    let session = Arc::clone(&t.session);
+    // The owner logs out while the feed is on its way.
+    let (changed, requests) = t.sync_with(
+        vec![card(&["steam-1"])],
+        vec![after(
+            move || drop(session.take().unwrap()),
+            page(
+                json!([row("g1", "BEATEN", &s(T + 9), &["steam-1"])]),
+                "c1",
+                false,
+            ),
+        )],
+    );
+    assert_eq!((changed, requests.len()), (0, 1));
+    assert_eq!(t.status("steam-1"), Some(format!("playing:{T}")));
+    let conn = t.conn();
+    assert!(remotes(&conn, &t.scope()).unwrap().is_empty());
+    assert_eq!(feed(&conn, &t.scope()).unwrap().cursor, None);
+}
+
+#[test]
+fn logged_out_is_known_without_the_keyring() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = session(&dir);
+    assert!(session.known_logged_out());
+    let t = setup();
+    assert!(!t.session.known_logged_out());
+    t.session.take().unwrap();
+    assert!(t.session.known_logged_out());
 }
 
 #[test]
@@ -385,22 +558,22 @@ fn a_401_logs_out_and_stops() {
 fn live_push_pull_and_regroup() {
     let server = std::env::var("GAMEJOURNAL_LIVE").unwrap();
     let token = std::env::var("GAMEJOURNAL_LIVE_TOKEN").unwrap();
+    let host = Url::parse(&server).unwrap();
+    assert!(
+        matches!(host.host_str(), Some("localhost" | "127.0.0.1")),
+        "only a local server"
+    );
     // Two Guild PCs on one account.
-    let pc = |name: &str| {
+    let pc = || {
         let dir = tempfile::tempdir().unwrap();
         let session = session(&dir);
         logged_in(&session, &server, &token);
         tauri::async_runtime::block_on(session.refresh());
-        assert!(
-            session
-                .profile(&session.credential().unwrap().unwrap())
-                .is_some(),
-            "{name}: no profile"
-        );
+        assert!(!session.known_logged_out(), "no profile");
         (dir, session)
     };
-    let (_a_dir, a) = pc("a");
-    let (_b_dir, b) = pc("b");
+    let (_a_dir, a) = pc();
+    let (_b_dir, b) = pc();
     let set = |s: &Test, keys: &[&str], status, at| {
         db::set_status(&mut db::open(&s.db).unwrap(), &strings(keys), status, at).unwrap();
     };
@@ -409,12 +582,26 @@ fn live_push_pull_and_regroup() {
         let c = s.credential().unwrap().unwrap();
         s.scope(&c).unwrap()
     };
-    let agreed = |s: &Test, card: &str| {
-        rows(&db::open(&s.db).unwrap(), &scope(s))
-            .unwrap()
-            .remove(card)
-    };
+    let agreed = |s: &Test, card: &str| row_of(&db::open(&s.db).unwrap(), &scope(s), card);
     let sync = |s: &Test, cards: Vec<Card>| tauri::async_runtime::block_on(s.sync_statuses(cards));
+    let client = Client::new(
+        &server,
+        Some(crate::gamejournal::client::Token::new(token.clone())),
+    )
+    .unwrap();
+    let on_server = |key: &str| {
+        let all = tauri::async_runtime::block_on(client.statuses(None)).unwrap();
+        all.statuses
+            .into_iter()
+            .find(|r| r.copy_keys.iter().any(|k| k == key))
+            .map(|r| {
+                format!(
+                    "{}:{}",
+                    r.status.to_ascii_lowercase(),
+                    millis(&r.at).unwrap() / 1000
+                )
+            })
+    };
     let t = crate::library::unix_now() - 1000;
     let merged = || card(&["steam-987650001", "epic-g2liveA"]);
 
@@ -429,21 +616,20 @@ fn live_push_pull_and_regroup() {
     let cards_a = || vec![merged(), card(&["gog-987650002"]), card(&["custom-g2live"])];
     assert_eq!(sync(&a, cards_a()), 0);
     let first = agreed(&a, "steam-987650001").expect("the merged card was taken");
-    println!("merged card: {first:?}");
     assert!(agreed(&a, "gog-987650002").is_some());
     assert!(agreed(&a, "custom-g2live").is_none());
+    assert!(a.synced_lately().is_some());
 
-    // PC b pulls both, then changes the GOG game later.
+    // PC b pulls both; one server game holds both keys, so nothing goes back up.
     let cards_b = || vec![merged(), card(&["gog-987650002"])];
     assert_eq!(sync(&b, cards_b()), 2);
     assert_eq!(get(&b, "epic-g2liveA"), Some(format!("beaten:{t}")));
-    // Already grouped on the server: nothing goes back up.
     assert_eq!(
         agreed(&b, "steam-987650001").unwrap().keys,
         Some(strings(&["steam-987650001", "epic-g2liveA"]))
     );
     set(&b, &["gog-987650002"], PlayStatus::Dropped, t + 100);
-    // Two edits within one second: the second is a second later and still taken.
+    // Two edits within one second: the second is a second later.
     set(
         &b,
         &["steam-987650001", "epic-g2liveA"],
@@ -462,7 +648,7 @@ fn live_push_pull_and_regroup() {
     );
     assert_eq!(sync(&b, cards_b()), 0);
 
-    // PC a takes the newer ones; its own older local edit loses.
+    // PC a takes the newer ones over its own older local edit.
     set(&a, &["gog-987650002"], PlayStatus::Beaten, t + 50);
     assert_eq!(sync(&a, cards_a()), 2);
     assert_eq!(
@@ -474,27 +660,57 @@ fn live_push_pull_and_regroup() {
         Some(format!("dropped:{}", t + 201))
     );
 
-    // A tie keeps the local status on both sides.
+    // Both PCs set the same second: the server keeps the first, and both PCs end up with it.
     set(&a, &["gog-987650002"], PlayStatus::Backlog, t + 300);
     set(&b, &["gog-987650002"], PlayStatus::Beaten, t + 300);
     sync(&a, cards_a());
     sync(&b, cards_b());
-    assert_eq!(
-        get(&b, "gog-987650002"),
-        Some(format!("beaten:{}", t + 300))
-    );
+    sync(&a, cards_a());
+    let backlog = Some(format!("backlog:{}", t + 300));
+    assert_eq!(get(&a, "gog-987650002"), backlog);
+    assert_eq!(get(&b, "gog-987650002"), backlog);
+    assert_eq!(on_server("gog-987650002"), backlog);
 
     // The twin goes on PC a: the Epic copy splits off with the card's last status and its cover.
-    sync(
-        &a,
+    let split = || {
         vec![
             card(&["steam-987650001"]),
             card(&["epic-g2liveA"]),
             card(&["gog-987650002"]),
-        ],
-    );
+        ]
+    };
+    sync(&a, split());
     let epic = agreed(&a, "epic-g2liveA").expect("the split Epic card was taken");
     assert_ne!(epic.game_id, first.game_id);
+    // A Steam-only change on PC b stays off PC a's Epic card.
+    set(
+        &b,
+        &["steam-987650001", "epic-g2liveA"],
+        PlayStatus::Backlog,
+        t + 400,
+    );
+    sync(
+        &b,
+        vec![card(&["steam-987650001"]), card(&["epic-g2liveA"])],
+    );
+    set(&b, &["steam-987650001"], PlayStatus::Beaten, t + 500);
+    sync(
+        &b,
+        vec![card(&["steam-987650001"]), card(&["epic-g2liveA"])],
+    );
+    sync(&a, split());
+    assert_eq!(
+        get(&a, "steam-987650001"),
+        Some(format!("beaten:{}", t + 500))
+    );
+    assert_eq!(
+        get(&a, "epic-g2liveA"),
+        Some(format!("backlog:{}", t + 400))
+    );
+    assert_eq!(
+        on_server("epic-g2liveA"),
+        Some(format!("backlog:{}", t + 400))
+    );
     // A cursor the server doesn't know: the feed starts over.
     {
         let conn = db::open(&a.db).unwrap();
@@ -502,21 +718,9 @@ fn live_push_pull_and_regroup() {
         f.cursor = Some("bogus.cursor".into());
         save_feed(&conn, &f).unwrap();
     }
-    sync(
-        &a,
-        vec![
-            card(&["steam-987650001"]),
-            card(&["epic-g2liveA"]),
-            card(&["gog-987650002"]),
-        ],
-    );
+    sync(&a, split());
     let fresh = feed(&db::open(&a.db).unwrap(), &scope(&a)).unwrap();
     assert_ne!(fresh.cursor.as_deref(), Some("bogus.cursor"));
-    let client = Client::new(
-        &server,
-        Some(crate::gamejournal::client::Token::new(token.clone())),
-    )
-    .unwrap();
     let all = tauri::async_runtime::block_on(client.statuses(None)).unwrap();
     for row in &all.statuses {
         println!(
