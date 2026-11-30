@@ -19,6 +19,7 @@ import {
   type ProtonKind,
   type QueuedAction,
   type QueueView,
+  type SignInCode,
   type Sort,
   type Store,
   type ToolView,
@@ -131,6 +132,16 @@ export function installProton(kind: ProtonKind, tag: string, onPercent: (percent
   channel.onmessage = onPercent
   return commands.installProton(kind, tag, channel)
 }
+/** Signs in to Game Journal; `onCode` hears the code to show while Guild waits for the owner to approve it. */
+export function gameJournalSignIn(onCode: (code: SignInCode) => void) {
+  const channel = new Channel<SignInCode>()
+  channel.onmessage = onCode
+  return commands.gameJournalSignIn(channel)
+}
+
+/** A local file (the Game Journal avatar) for an `<img>`. */
+export const fileUrl = (path: string) => convertFileSrc(path)
+
 /** The system folder picker; null when it was closed without picking. */
 export async function pickFolder(): Promise<string | null> {
   const path = await open({ directory: true })

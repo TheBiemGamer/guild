@@ -35,6 +35,11 @@ pub const IGDB_CLIENT_ID: &str = "igdb_client_id";
 pub const LIBRARY_SORT: &str = "library_sort";
 /// Name of the signed-in Steam account. Not a secret; the refresh token is in Credential Manager.
 pub const STEAM_ACCOUNT: &str = "steam_account";
+/// Game Journal's address, an origin (`gamejournal::client::server_origin`); none is `DEFAULT_SERVER`.
+pub const GAMEJOURNAL_SERVER: &str = "gamejournal_server";
+/// The signed-in Game Journal account from `GET /api/v1/me`, as JSON. Not a secret; the token is in the keyring.
+/// Internal: not in `validate`.
+pub const GAMEJOURNAL_PROFILE: &str = "gamejournal_profile";
 /// The newest app version that has started here, for the "Updated to" notice. Internal: not in `validate`.
 const SEEN_VERSION: &str = "seen_version";
 
@@ -102,6 +107,9 @@ pub fn validate(name: &str, value: Option<&str>) -> Result<(), Msg> {
             _ => Ok(()),
         },
         IGDB_CLIENT_ID | PROTON => Ok(()),
+        GAMEJOURNAL_SERVER => value.map_or(Ok(()), |v| {
+            crate::gamejournal::client::server_origin(v).map(drop)
+        }),
         LIBRARY_SORT if value.is_some_and(|v| Sort::parse(v).is_none()) => {
             Err(msg!(unknownSort, value = format!("{value:?}")))
         }
@@ -119,6 +127,13 @@ pub fn validate(name: &str, value: Option<&str>) -> Result<(), Msg> {
 pub fn update(conn: &Connection, name: &str, value: Option<&str>) -> Result<(), Msg> {
     let value = value.map(str::trim).filter(|v| !v.is_empty());
     validate(name, value)?;
+    if name == GAMEJOURNAL_SERVER {
+        let origin = value
+            .map(crate::gamejournal::client::server_origin)
+            .transpose()?;
+        let origin = origin.filter(|o| o != crate::gamejournal::client::DEFAULT_SERVER);
+        return db::set_setting(conn, name, origin.as_deref()).map_err(Msg::from);
+    }
     db::set_setting(conn, name, value).map_err(Msg::from)
 }
 
@@ -139,6 +154,14 @@ pub fn take_updated(conn: &Connection, current: &str) -> Option<String> {
         return None;
     }
     seen.map(|_| current.to_string())
+}
+
+/// The Game Journal server Guild signs in to.
+pub fn gamejournal_server(conn: &Connection) -> String {
+    db::setting(conn, GAMEJOURNAL_SERVER)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| crate::gamejournal::client::DEFAULT_SERVER.into())
 }
 
 /// Whether the Background portal was last told to start Guild on login (a Flatpak only).
@@ -167,6 +190,12 @@ const SERVICE: &str = "cloud.biem.guild";
 const SECRET_USER: &str = "igdb-client-secret";
 const GRID_KEY_USER: &str = "steamgriddb";
 pub const STEAM_TOKEN_USER: &str = "steam-refresh-token";
+// Tests never touch a real sign-in.
+const GAMEJOURNAL_TOKEN_USER: &str = if cfg!(test) {
+    "gamejournal-token-test"
+} else {
+    "gamejournal-token"
+};
 
 /// The IGDB Client Secret, if one is saved.
 pub fn secret() -> Option<String> {
@@ -196,6 +225,16 @@ pub fn steam_token() -> Option<String> {
 /// Saves the Steam refresh token, or deletes it for `None`. Errors never include the value.
 pub fn set_steam_token(value: Option<&str>) -> Result<(), Msg> {
     write(STEAM_TOKEN_USER, value)
+}
+
+/// The Game Journal session token, if Guild is signed in.
+pub fn gamejournal_token() -> Option<crate::gamejournal::client::Token> {
+    read(GAMEJOURNAL_TOKEN_USER).map(crate::gamejournal::client::Token::new)
+}
+
+/// Saves the Game Journal token, or deletes it for `None`. Errors never include the value.
+pub fn set_gamejournal_token(value: Option<&crate::gamejournal::client::Token>) -> Result<(), Msg> {
+    write(GAMEJOURNAL_TOKEN_USER, value.map(|t| t.expose()))
 }
 
 /// Moves the secrets saved under the name before the rename (`migrate::secrets`).
@@ -425,6 +464,37 @@ mod tests {
         assert_eq!(read(user), None);
         // Deleting what isn't there is fine.
         write(user, None).unwrap();
+    }
+
+    #[test]
+    fn gamejournal_server_is_an_origin_and_defaults() {
+        let (_dir, conn) = memory();
+        assert_eq!(gamejournal_server(&conn), "https://journal.biem.cloud");
+        update(
+            &conn,
+            GAMEJOURNAL_SERVER,
+            Some(" https://Journal.Example.org/ "),
+        )
+        .unwrap();
+        assert_eq!(gamejournal_server(&conn), "https://journal.example.org");
+        assert!(
+            update(
+                &conn,
+                GAMEJOURNAL_SERVER,
+                Some("http://journal.example.org")
+            )
+            .is_err()
+        );
+        assert_eq!(gamejournal_server(&conn), "https://journal.example.org");
+        // The default is stored as no setting.
+        update(
+            &conn,
+            GAMEJOURNAL_SERVER,
+            Some("https://journal.biem.cloud"),
+        )
+        .unwrap();
+        assert_eq!(db::setting(&conn, GAMEJOURNAL_SERVER).unwrap(), None);
+        assert!(validate(GAMEJOURNAL_PROFILE, Some("{}")).is_err());
     }
 
     #[test]

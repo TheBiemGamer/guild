@@ -3,6 +3,7 @@
 
 pub mod custom;
 pub mod game;
+pub mod gamejournal;
 pub mod install;
 pub mod library;
 pub mod lists;
@@ -55,6 +56,8 @@ pub struct AppState {
     /// What the password login asks next.
     steam_pw_steps:
         tokio::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<settings::LoginStep>>>,
+    /// The Game Journal device sign-in in progress, if any.
+    game_journal: crate::gamejournal::SignIns,
     /// The update found by the last check. Held across a check, so checks never stack.
     update: tokio::sync::Mutex<Option<tauri_plugin_updater::Update>>,
 }
@@ -100,6 +103,8 @@ struct Shared {
     awake: Option<crate::platform::Awake>,
     /// Steam rejected the saved token; the Settings dot asks the owner to connect again.
     steam_attention: bool,
+    /// Game Journal ended Guild's session (a 401); cleared by signing in or out.
+    game_journal_attention: bool,
     /// An owned-games fetch is in flight.
     owned_running: bool,
     /// When the last owned-games fetch started; non-forced fetches wait `OWNED_RETRY_SECS` after it.
@@ -169,6 +174,7 @@ impl AppState {
             steam_session_gen: std::sync::atomic::AtomicU64::new(0),
             steam_pw_codes: Mutex::new(None),
             steam_pw_steps: tokio::sync::Mutex::new(None),
+            game_journal: crate::gamejournal::SignIns::default(),
             update: tokio::sync::Mutex::new(None),
         }
     }

@@ -14,6 +14,7 @@ mod epic_login;
 mod epic_playtime;
 #[cfg(target_os = "linux")]
 mod game_tools;
+mod gamejournal;
 mod gamesdb;
 mod gog_login;
 mod igdb;
@@ -187,6 +188,11 @@ fn bindings() -> tauri_specta::Builder<tauri::Wry> {
             commands::settings::steam_login_cancel,
             commands::settings::steam_disconnect,
             commands::settings::open_twitch_console,
+            commands::gamejournal::game_journal,
+            commands::gamejournal::game_journal_sign_in,
+            commands::gamejournal::game_journal_sign_in_cancel,
+            commands::gamejournal::game_journal_open_page,
+            commands::gamejournal::game_journal_sign_out,
             commands::game::open_folder,
             commands::game::open_link,
             commands::settings::open_igdb,

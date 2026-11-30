@@ -78,6 +78,7 @@ expression: library
   "gogAttention": true,
   "amazon": null,
   "amazonAttention": false,
+  "gameJournalAttention": false,
   "stores": [
     "steam",
     "epic",

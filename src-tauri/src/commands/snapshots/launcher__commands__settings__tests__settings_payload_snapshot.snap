@@ -38,5 +38,16 @@ expression: view
   "appVersion": "[version]",
   "tools": [],
   "runner": null,
-  "cacheBytes": 1048576
+  "cacheBytes": 1048576,
+  "gameJournal": {
+    "server": "https://journal.biem.cloud",
+    "defaultServer": "https://journal.biem.cloud",
+    "signedIn": true,
+    "account": {
+      "username": "test-user",
+      "displayName": "Test",
+      "avatar": null
+    },
+    "attention": false
+  }
 }

@@ -253,6 +253,19 @@ export const commands = {
 	steamDisconnect: () => __TAURI_INVOKE<null>("steam_disconnect"),
 	/**  The page where the owner creates the Twitch application IGDB needs. */
 	openTwitchConsole: () => __TAURI_INVOKE<null>("open_twitch_console"),
+	/**  Settings' Game Journal row, refreshed from the server when signed in. */
+	gameJournal: () => __TAURI_INVOKE<GameJournalView>("game_journal"),
+	/**
+	 *  Signs in with the device flow: sends the code to show through `on_code`, opens the approval page, and polls until
+	 *  the owner approves or denies it, the code expires, or `game_journal_sign_in_cancel`. A new sign-in stops the last.
+	 */
+	gameJournalSignIn: (onCode: Channel<SignInCode>) => __TAURI_INVOKE<GameJournalView>("game_journal_sign_in", { onCode }),
+	/**  Stops the running sign-in, if any. */
+	gameJournalSignInCancel: () => __TAURI_INVOKE<void>("game_journal_sign_in_cancel"),
+	/**  Opens the server's approval page for `user_code` again. */
+	gameJournalOpenPage: (userCode: string) => __TAURI_INVOKE<null>("game_journal_open_page", { userCode }),
+	/**  Ends the session on the server (best effort), then forgets it here. */
+	gameJournalSignOut: () => __TAURI_INVOKE<null>("game_journal_sign_out"),
 	/**  Opens an installed game's folder in File Explorer. */
 	openFolder: (key: string) => __TAURI_INVOKE<null>("open_folder", { key }),
 	/**  Opens one of the game page's links in the default browser. The URL is built here from the kind. */
@@ -280,6 +293,13 @@ export const commands = {
 };
 
 /* Types */
+export type Account = {
+	username: string,
+	displayName: string,
+	/**  The avatar file, for the asset protocol. */
+	avatar: string | null,
+};
+
 export type Action = "play" | 
 /**  Epic and GOG: start an out-of-date game without updating it first (a GOG Play never updates). */
 "playOutdated" | "install" | 
@@ -453,6 +473,17 @@ export type GameInfo = {
 	hasDlc?: boolean | null,
 };
 
+export type GameJournalView = {
+	/**  The server address; `DEFAULT_SERVER` unless the owner set another. */
+	server: string,
+	defaultServer: string,
+	signedIn: boolean,
+	/**  From the last `GET /api/v1/me`; `None` until one answered. */
+	account: Account | null,
+	/**  Game Journal ended the session (a 401): the Settings dot and "Signed out of Game Journal". */
+	attention: boolean,
+};
+
 export type GamePrefix = {
 	/**  Whether winetricks can run in it: the system's, or one a Proton build here bundles. */
 	winetricks: boolean,
@@ -553,6 +584,8 @@ export type Library = {
 	amazon: StoreLogin | null,
 	/**  The same for Amazon. */
 	amazonAttention: boolean,
+	/**  Game Journal signed Guild out. */
+	gameJournalAttention: boolean,
 	/**  The stores the whole library has a game from, in toolbar order; games the owner added don't count. */
 	stores: Store[],
 	/**  For the sidebar's rows. */
@@ -741,6 +774,15 @@ export type SettingsView = {
 	/**  Linux: what Windows games run with; `None` on Windows. */
 	runner: RunnerView | null,
 	cacheBytes: number,
+	gameJournal: GameJournalView,
+};
+
+/**  What the owner types at the server's `/device` page. */
+export type SignInCode = {
+	/**  `ABCD-EFGH`. */
+	userCode: string,
+	/**  The page as the owner reads it, like `journal.biem.cloud/device`. */
+	page: string,
 };
 
 export type Sort = "title" | "lastPlayed" | 

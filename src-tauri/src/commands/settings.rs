@@ -349,6 +349,7 @@ pub struct SettingsView {
     /// Linux: what Windows games run with; `None` on Windows.
     runner: Option<crate::platform::RunnerView>,
     cache_bytes: u64,
+    game_journal: super::gamejournal::GameJournalView,
 }
 
 #[tauri::command]
@@ -428,6 +429,7 @@ pub async fn settings_view(app: AppHandle) -> Res<SettingsView> {
             tools: tools::view(),
             runner: crate::platform::runner(),
             cache_bytes,
+            game_journal: super::gamejournal::view(&app)?,
         })
     })
     .await
@@ -479,6 +481,9 @@ pub async fn update_setting(app: AppHandle, name: String, value: Option<String>)
                     msg!(cantChangeAutostart, detail = e.to_string())
                 }
             });
+        }
+        if name == settings::GAMEJOURNAL_SERVER && settings::gamejournal_token().is_some() {
+            return Err(msg!(gameJournalSignOutFirst));
         }
         let state = app.state::<AppState>();
         let conn = cache::db::open(&state.dirs.db)?;
@@ -1106,6 +1111,17 @@ mod tests {
             tools: Vec::new(),
             runner: None,
             cache_bytes: 1 << 20,
+            game_journal: super::super::gamejournal::GameJournalView {
+                server: "https://journal.biem.cloud".into(),
+                default_server: "https://journal.biem.cloud",
+                signed_in: true,
+                account: Some(super::super::gamejournal::Account {
+                    username: "test-user".into(),
+                    display_name: "Test".into(),
+                    avatar: None,
+                }),
+                attention: false,
+            },
         };
         insta::assert_json_snapshot!(view, { ".appVersion" => "[version]", ".epicInstallDir" => "[path]" });
     }

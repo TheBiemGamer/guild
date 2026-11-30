@@ -103,6 +103,8 @@ pub struct Library {
     amazon: Option<StoreLogin>,
     /// The same for Amazon.
     amazon_attention: bool,
+    /// Game Journal signed Guild out.
+    game_journal_attention: bool,
     /// The stores the whole library has a game from, in toolbar order; games the owner added don't count.
     stores: Vec<ProviderKind>,
     /// For the sidebar's rows.
@@ -215,6 +217,7 @@ pub fn library(
         gog_attention,
         amazon: s.amazon_login,
         amazon_attention,
+        game_journal_attention: s.game_journal_attention,
         stores: stores_in_use(&s.games),
         counts: sidebar_counts(&s.entries, &s.games, &s.lists),
     }
@@ -1965,6 +1968,7 @@ mod tests {
             gog_attention: true,
             amazon: None,
             amazon_attention: false,
+            game_journal_attention: false,
             stores: stores_in_use(&games),
             counts: sidebar_counts(&entries, &games, &lists),
         };
