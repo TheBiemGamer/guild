@@ -379,3 +379,154 @@ fn a_401_logs_out_and_stops() {
     let taken = tauri::async_runtime::block_on(s.session.sync_statuses(vec![card(&["steam-1"])]));
     assert_eq!(taken, 0);
 }
+
+#[test]
+#[ignore = "needs a local Game Journal: GAMEJOURNAL_LIVE=http://localhost:3100 and GAMEJOURNAL_LIVE_TOKEN"]
+fn live_push_pull_and_regroup() {
+    let server = std::env::var("GAMEJOURNAL_LIVE").unwrap();
+    let token = std::env::var("GAMEJOURNAL_LIVE_TOKEN").unwrap();
+    // Two Guild PCs on one account.
+    let pc = |name: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let session = session(&dir);
+        logged_in(&session, &server, &token);
+        tauri::async_runtime::block_on(session.refresh());
+        assert!(
+            session
+                .profile(&session.credential().unwrap().unwrap())
+                .is_some(),
+            "{name}: no profile"
+        );
+        (dir, session)
+    };
+    let (_a_dir, a) = pc("a");
+    let (_b_dir, b) = pc("b");
+    let set = |s: &Test, keys: &[&str], status, at| {
+        db::set_status(&mut db::open(&s.db).unwrap(), &strings(keys), status, at).unwrap();
+    };
+    let get = |s: &Test, key: &str| db::pref(&db::open(&s.db).unwrap(), key, db::STATUS).unwrap();
+    let scope = |s: &Test| {
+        let c = s.credential().unwrap().unwrap();
+        s.scope(&c).unwrap()
+    };
+    let agreed = |s: &Test, card: &str| {
+        rows(&db::open(&s.db).unwrap(), &scope(s))
+            .unwrap()
+            .remove(card)
+    };
+    let sync = |s: &Test, cards: Vec<Card>| tauri::async_runtime::block_on(s.sync_statuses(cards));
+    let t = crate::library::unix_now() - 1000;
+    let merged = || card(&["steam-987650001", "epic-g2liveA"]);
+
+    set(
+        &a,
+        &["steam-987650001", "epic-g2liveA"],
+        PlayStatus::Beaten,
+        t,
+    );
+    set(&a, &["gog-987650002"], PlayStatus::Playing, t);
+    set(&a, &["custom-g2live"], PlayStatus::Dropped, t);
+    let cards_a = || vec![merged(), card(&["gog-987650002"]), card(&["custom-g2live"])];
+    assert_eq!(sync(&a, cards_a()), 0);
+    let first = agreed(&a, "steam-987650001").expect("the merged card was taken");
+    println!("merged card: {first:?}");
+    assert!(agreed(&a, "gog-987650002").is_some());
+    assert!(agreed(&a, "custom-g2live").is_none());
+
+    // PC b pulls both, then changes the GOG game later.
+    let cards_b = || vec![merged(), card(&["gog-987650002"])];
+    assert_eq!(sync(&b, cards_b()), 2);
+    assert_eq!(get(&b, "epic-g2liveA"), Some(format!("beaten:{t}")));
+    // Already grouped on the server: nothing goes back up.
+    assert_eq!(
+        agreed(&b, "steam-987650001").unwrap().keys,
+        Some(strings(&["steam-987650001", "epic-g2liveA"]))
+    );
+    set(&b, &["gog-987650002"], PlayStatus::Dropped, t + 100);
+    // Two edits within one second: the second is a second later and still taken.
+    set(
+        &b,
+        &["steam-987650001", "epic-g2liveA"],
+        PlayStatus::Playing,
+        t + 200,
+    );
+    set(
+        &b,
+        &["steam-987650001", "epic-g2liveA"],
+        PlayStatus::Dropped,
+        t + 200,
+    );
+    assert_eq!(
+        get(&b, "steam-987650001"),
+        Some(format!("dropped:{}", t + 201))
+    );
+    assert_eq!(sync(&b, cards_b()), 0);
+
+    // PC a takes the newer ones; its own older local edit loses.
+    set(&a, &["gog-987650002"], PlayStatus::Beaten, t + 50);
+    assert_eq!(sync(&a, cards_a()), 2);
+    assert_eq!(
+        get(&a, "gog-987650002"),
+        Some(format!("dropped:{}", t + 100))
+    );
+    assert_eq!(
+        get(&a, "epic-g2liveA"),
+        Some(format!("dropped:{}", t + 201))
+    );
+
+    // A tie keeps the local status on both sides.
+    set(&a, &["gog-987650002"], PlayStatus::Backlog, t + 300);
+    set(&b, &["gog-987650002"], PlayStatus::Beaten, t + 300);
+    sync(&a, cards_a());
+    sync(&b, cards_b());
+    assert_eq!(
+        get(&b, "gog-987650002"),
+        Some(format!("beaten:{}", t + 300))
+    );
+
+    // The twin goes on PC a: the Epic copy splits off with the card's last status and its cover.
+    sync(
+        &a,
+        vec![
+            card(&["steam-987650001"]),
+            card(&["epic-g2liveA"]),
+            card(&["gog-987650002"]),
+        ],
+    );
+    let epic = agreed(&a, "epic-g2liveA").expect("the split Epic card was taken");
+    assert_ne!(epic.game_id, first.game_id);
+    // A cursor the server doesn't know: the feed starts over.
+    {
+        let conn = db::open(&a.db).unwrap();
+        let mut f = feed(&conn, &scope(&a)).unwrap();
+        f.cursor = Some("bogus.cursor".into());
+        save_feed(&conn, &f).unwrap();
+    }
+    sync(
+        &a,
+        vec![
+            card(&["steam-987650001"]),
+            card(&["epic-g2liveA"]),
+            card(&["gog-987650002"]),
+        ],
+    );
+    let fresh = feed(&db::open(&a.db).unwrap(), &scope(&a)).unwrap();
+    assert_ne!(fresh.cursor.as_deref(), Some("bogus.cursor"));
+    let client = Client::new(
+        &server,
+        Some(crate::gamejournal::client::Token::new(token.clone())),
+    )
+    .unwrap();
+    let all = tauri::async_runtime::block_on(client.statuses(None)).unwrap();
+    for row in &all.statuses {
+        println!(
+            "{} {} {} {:?}",
+            row.game_id, row.status, row.at, row.copy_keys
+        );
+    }
+    assert!(
+        all.statuses
+            .iter()
+            .all(|r| !r.copy_keys.iter().any(|k| k.starts_with("custom-")))
+    );
+}
