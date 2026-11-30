@@ -1145,10 +1145,8 @@ fn live_push_pull_and_regroup() {
     let cards_b = || vec![merged(), card(&["gog-987650002"])];
     assert_eq!(sync(&b, cards_b()), 2);
     assert_eq!(get(&b, "epic-g2liveA"), Some(format!("beaten:{t}")));
-    assert_eq!(
-        agreed(&b, "steam-987650001").unwrap().keys,
-        Some(strings(&["steam-987650001", "epic-g2liveA"]))
-    );
+    assert_eq!(agreed(&b, "steam-987650001").unwrap().sent, None);
+    assert!(b.synced_lately().is_some());
     set(&b, &["gog-987650002"], PlayStatus::Dropped, t + 100);
     // Two edits within one second: the second is a second later.
     set(
