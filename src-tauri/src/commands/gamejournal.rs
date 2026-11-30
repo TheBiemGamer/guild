@@ -256,7 +256,21 @@ async fn sync_statuses(app: &AppHandle) {
             .collect()
     };
     let session = state.game_journal.clone();
-    if publish(app, session.sync_statuses(cards)).await > 0 {
+    let still: crate::gamejournal::statuses::Still = {
+        let app = app.clone();
+        std::sync::Arc::new(move |key: &str, keys: &[String]| {
+            let state = app.state::<AppState>();
+            let s = state.lock();
+            crate::entries::find(&s.entries, &s.games, key).is_some_and(|e| {
+                e.key == key
+                    && e.copies
+                        .iter()
+                        .map(|&i| s.games[i].key())
+                        .eq(keys.iter().cloned())
+            })
+        })
+    };
+    if publish(app, session.sync_statuses(cards, still)).await > 0 {
         let app = app.clone();
         let reread = blocking(move || super::lists::reread(&app.state::<AppState>())).await;
         if let Err(e) = reread {

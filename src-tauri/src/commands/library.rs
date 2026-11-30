@@ -431,6 +431,8 @@ pub(crate) fn fill_twins(app: AppHandle) {
                         regroup(&mut s);
                         // The next poll tells the UI to re-ask the library.
                         s.library_changed = true;
+                        // Cards may have merged: their copy keys go to Game Journal.
+                        state.game_journal.wake_statuses();
                     }
                 }
                 Err(e) => {

@@ -46,7 +46,7 @@ impl Setup {
 
     fn sync_with(&self, cards: Vec<Card>, answers: Vec<Answer>) -> (usize, Vec<String>) {
         let (_, server) = serve_on(self.port, answers);
-        let changed = tauri::async_runtime::block_on(self.session.sync_statuses(cards));
+        let changed = tauri::async_runtime::block_on(self.session.sync_statuses(cards, always()));
         (changed, server.join().unwrap())
     }
 
@@ -73,6 +73,10 @@ impl Setup {
     fn synced(&self) -> Option<i64> {
         self.session.synced_lately()
     }
+}
+
+fn always() -> Still {
+    Arc::new(|_, _| true)
 }
 
 fn strings(keys: &[&str]) -> Vec<String> {
@@ -265,74 +269,49 @@ fn a_status_that_won_on_the_server_comes_back_unless_the_card_changed_meanwhile(
 }
 
 #[test]
-fn merged_then_split_cards_keep_each_games_status_apart() {
+fn a_card_split_in_guild_keeps_its_link_on_game_journal() {
     let t = setup();
-    t.set(&["steam-1"], PlayStatus::Beaten, T);
-    t.set(&["epic-A"], PlayStatus::Beaten, T);
-    let (_, requests) = t.sync(
-        vec![card(&["steam-1"]), card(&["epic-A"])],
-        vec![
-            empty_page(),
-            results(vec![
-                ack("g1", "BEATEN", &s(T), &["steam-1"]),
-                ack("gA", "BEATEN", &s(T), &["epic-A"]),
-            ]),
-        ],
-    );
-    let mut epic = sent(&["epic-A"], "BEATEN", T);
-    epic["epicCover"] = COVER.into();
-    assert_eq!(items(&requests[1])[1], epic);
-    // The twin is found: one card, sent with both keys and no Epic cover; the Epic card's row goes.
-    let (_, requests) = t.sync(
+    t.set(&["steam-1", "epic-A"], PlayStatus::Beaten, T);
+    t.sync(
         vec![card(&["steam-1", "epic-A"])],
         vec![
             empty_page(),
             results(vec![ack("g1", "BEATEN", &s(T), &["steam-1", "epic-A"])]),
         ],
     );
-    assert_eq!(
-        items(&requests[1]),
-        [sent(&["steam-1", "epic-A"], "BEATEN", T)]
-    );
-    assert_eq!(t.row("epic-A"), None);
-    // Split again on this PC, which sent the merge: the Epic copy goes up with `split`, once.
+    // The twin match goes away here: two cards, but Game Journal keeps the link, so nothing is sent to move it.
     let split = || vec![card(&["steam-1"]), card(&["epic-A"])];
-    let (_, requests) = t.sync(
-        split(),
-        vec![
-            empty_page(),
-            results(vec![ack("gA", "BEATEN", &s(T), &["epic-A"])]),
-            results(vec![ack("g1", "BEATEN", &s(T), &["steam-1"])]),
-        ],
-    );
-    // Only the Epic copy leaves the merge; it goes first, in a batch of its own.
-    epic["split"] = true.into();
-    assert_eq!(items(&requests[1]), [epic]);
-    assert_eq!(items(&requests[2]), [sent(&["steam-1"], "BEATEN", T)]);
     let (_, requests) = t.sync(split(), vec![empty_page()]);
     assert_eq!(requests.len(), 1);
-    // A newer status of the Steam game stays off the Epic card, and the Epic game's off the Steam card.
+    assert!(t.synced().is_some());
+    // The linked game's newer status reaches both cards.
     let (changed, _) = t.sync(
         split(),
         vec![page(
-            json!([row("g1", "DROPPED", &s(T + 10), &["steam-1"])]),
+            json!([row("g1", "DROPPED", &s(T + 10), &["steam-1", "epic-A"])]),
             "c2",
             false,
         )],
     );
-    assert_eq!(changed, 1);
-    assert_eq!(t.status("epic-A"), Some(format!("beaten:{T}")));
-    let (changed, _) = t.sync(
+    assert_eq!(changed, 2);
+    assert_eq!(t.status("epic-A"), Some(format!("dropped:{}", T + 10)));
+    // An edit of the Epic card goes up with its key alone, which Game Journal resolves through the link.
+    t.set(&["epic-A"], PlayStatus::Playing, T + 20);
+    let (_, requests) = t.sync(
         split(),
-        vec![page(
-            json!([row("gA", "PLAYING", &s(T + 20), &["epic-A"])]),
-            "c3",
-            false,
-        )],
+        vec![
+            empty_page(),
+            results(vec![ack(
+                "g1",
+                "PLAYING",
+                &s(T + 20),
+                &["steam-1", "epic-A"],
+            )]),
+        ],
     );
-    assert_eq!(changed, 1);
-    assert_eq!(t.status("steam-1"), Some(format!("dropped:{}", T + 10)));
-    assert_eq!(t.status("epic-A"), Some(format!("playing:{}", T + 20)));
+    let mut epic = sent(&["epic-A"], "PLAYING", T + 20);
+    epic["epicCover"] = COVER.into();
+    assert_eq!(items(&requests[1]), [epic]);
 }
 
 #[test]
@@ -438,7 +417,8 @@ fn offline_then_a_later_sync_pushes() {
     let t = setup();
     t.set(&["steam-1"], PlayStatus::Playing, T);
     // Nothing listens on the port yet.
-    let offline = tauri::async_runtime::block_on(t.session.sync_statuses(vec![card(&["steam-1"])]));
+    let offline =
+        tauri::async_runtime::block_on(t.session.sync_statuses(vec![card(&["steam-1"])], always()));
     assert_eq!(offline, 0);
     assert_eq!(t.row("steam-1"), None);
     assert!(t.session.credential().unwrap().is_some());
@@ -577,44 +557,104 @@ fn failed() -> Value {
 }
 
 #[test]
-fn a_partial_split_then_a_merge_sends_the_merge_again() {
+fn a_card_that_failed_in_a_batch_goes_again_and_only_it() {
+    // The first card fails and the second is taken, then the other way round.
+    let keys = ["steam-1", "steam-2"];
+    for failing in [0, 1] {
+        let t = setup();
+        for key in keys {
+            t.set(&[key], PlayStatus::Playing, T);
+        }
+        let cards = || keys.iter().map(|k| card(&[k])).collect::<Vec<_>>();
+        let taken = |i: usize| ack(["g1", "g2"][i], "PLAYING", &s(T), &[keys[i]]);
+        let mut answers = vec![taken(0), taken(1)];
+        answers[failing] = failed();
+        t.sync(cards(), vec![empty_page(), results(answers)]);
+        assert_eq!(t.synced(), None);
+        let (_, requests) = t.sync(cards(), vec![empty_page(), results(vec![taken(failing)])]);
+        assert_eq!(items(&requests[1]), [sent(&[keys[failing]], "PLAYING", T)]);
+        assert!(t.synced().is_some());
+    }
+}
+
+#[test]
+fn a_key_on_no_game_goes_up_once_and_a_key_on_another_game_stays() {
     let t = setup();
-    t.set(&["steam-1", "epic-A"], PlayStatus::Beaten, T);
-    let merged = || vec![card(&["steam-1", "epic-A"])];
-    t.sync(
-        merged(),
-        vec![
-            empty_page(),
-            results(vec![ack("g1", "BEATEN", &s(T), &["steam-1", "epic-A"])]),
-        ],
-    );
-    // Split: the Steam card fails on the server, the Epic one is taken (and leaves the Steam game there).
+    // Game Journal has the Steam copy on g1 and the GOG copy linked to g7 by another PC; it has never seen the Epic one.
+    let feed = || {
+        page(
+            json!([
+                row("g1", "BEATEN", &s(T), &["steam-1"]),
+                row("g7", "PLAYING", &s(T - 50), &["gog-7"]),
+            ]),
+            "c1",
+            false,
+        )
+    };
+    let cards = || vec![card(&["steam-1", "epic-A", "gog-7"])];
     let (_, requests) = t.sync(
-        vec![card(&["steam-1"]), card(&["epic-A"])],
+        cards(),
         vec![
-            empty_page(),
-            results(vec![ack("gA", "BEATEN", &s(T), &["epic-A"])]),
-            results(vec![failed()]),
-        ],
-    );
-    assert_eq!(items(&requests[1])[0]["split"], true);
-    assert_eq!(items(&requests[2]), [sent(&["steam-1"], "BEATEN", T)]);
-    // Merged again before the Steam card's retry: Game Journal has them apart, so the merge goes up.
-    let (_, requests) = t.sync(
-        merged(),
-        vec![
-            empty_page(),
+            feed(),
             results(vec![ack("g1", "BEATEN", &s(T), &["steam-1", "epic-A"])]),
         ],
     );
     assert_eq!(
         items(&requests[1]),
-        [sent(&["steam-1", "epic-A"], "BEATEN", T)]
+        [sent(&["steam-1", "epic-A", "gog-7"], "BEATEN", T)]
     );
-    assert_eq!(
-        t.row("steam-1").unwrap().keys,
-        Some(strings(&["steam-1", "epic-A"]))
+    // The GOG copy stays on its own game there: not sent again, and the sync is complete.
+    let (_, requests) = t.sync(cards(), vec![feed()]);
+    assert_eq!(requests.len(), 1);
+    assert!(t.synced().is_some());
+}
+
+#[test]
+fn a_card_whose_keys_changed_during_the_sync_waits() {
+    let t = setup();
+    t.set(&["steam-1"], PlayStatus::Playing, T);
+    let (_, server) = serve_on(t.port, vec![empty_page()]);
+    // The twin lookup merged the card meanwhile.
+    let changed: Still = Arc::new(|_, _| false);
+    tauri::async_runtime::block_on(t.session.sync_statuses(vec![card(&["steam-1"])], changed));
+    assert_eq!(server.join().unwrap().len(), 1);
+    assert_eq!(t.synced(), None);
+}
+
+#[test]
+fn a_log_out_while_the_database_is_busy_changes_nothing() {
+    let t = setup();
+    let db = t.session.db.clone();
+    // Another writer holds the database while the feed page arrives.
+    let (locked_tx, locked) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let conn = db::open(&db).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        locked_tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        conn.execute_batch("COMMIT").unwrap();
+    });
+    locked.recv().unwrap();
+    let session = Arc::clone(&t.session);
+    let logout = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        session.take().unwrap();
+    });
+    let (changed, _) = t.sync(
+        vec![card(&["steam-1"])],
+        vec![page(
+            json!([row("g1", "BEATEN", &s(T), &["steam-1"])]),
+            "c1",
+            false,
+        )],
     );
+    writer.join().unwrap();
+    logout.join().unwrap();
+    assert_eq!(changed, 0);
+    assert_eq!(t.status("steam-1"), None);
+    let conn = t.conn();
+    assert!(games(&conn, &t.scope()).unwrap().is_empty());
+    assert_eq!(feed(&conn, &t.scope()).unwrap().cursor, None);
 }
 
 #[test]
@@ -783,7 +823,7 @@ fn another_account_starts_over_and_the_old_one_is_dropped() {
 }
 
 #[test]
-fn a_pc_that_never_merged_never_splits() {
+fn a_pc_with_only_the_epic_copy_edits_through_the_link() {
     let t = setup();
     // Another PC merged the Steam and Epic copies; this PC has only the Epic one.
     let merged = || {
@@ -855,7 +895,7 @@ fn a_card_without_a_copy_another_pc_merged_leaves_that_copy_alone() {
 }
 
 #[test]
-fn a_merged_copy_whose_partner_left_the_library_splits_once() {
+fn a_merged_copy_whose_partner_left_the_library_stays_linked() {
     let t = setup();
     t.set(&["steam-1", "epic-A"], PlayStatus::Beaten, T);
     t.sync(
@@ -865,20 +905,101 @@ fn a_merged_copy_whose_partner_left_the_library_splits_once() {
             results(vec![ack("g1", "BEATEN", &s(T), &["steam-1", "epic-A"])]),
         ],
     );
-    // The Steam copy is gone: only the Epic card is left.
-    let (_, requests) = t.sync(
-        vec![card(&["epic-A"])],
-        vec![
-            empty_page(),
-            results(vec![ack("gA", "BEATEN", &s(T), &["epic-A"])]),
-        ],
-    );
-    let mut epic = sent(&["epic-A"], "BEATEN", T);
-    epic["epicCover"] = COVER.into();
-    epic["split"] = true.into();
-    assert_eq!(items(&requests[1]), [epic]);
+    // The Steam copy is gone: only the Epic card is left, and nothing needs sending.
     let (_, requests) = t.sync(vec![card(&["epic-A"])], vec![empty_page()]);
     assert_eq!(requests.len(), 1);
+    assert!(t.synced().is_some());
+}
+
+#[test]
+fn an_equal_status_on_two_accounts_belongs_to_each() {
+    let t = setup();
+    let merged = || vec![card(&["steam-1", "epic-A"])];
+    // Account u1 gives the card its status.
+    t.sync(
+        merged(),
+        vec![page(
+            json!([row("g1", "BEATEN", &s(T), &["steam-1", "epic-A"])]),
+            "c1",
+            false,
+        )],
+    );
+    let switch = |id: &str| {
+        t.session.take().unwrap();
+        let credential = logged_in(&t.session, &format!("http://127.0.0.1:{}", t.port), "tok");
+        let me = Me {
+            id: id.into(),
+            username: id.into(),
+            display_name: id.into(),
+            avatar_url: None,
+        };
+        let generation = *t.session.life();
+        t.session
+            .save_profile(generation, &credential.id, &me, None);
+    };
+    // u2 has the same status, but only the Steam copy: its own observation goes up to link the Epic one.
+    switch("u2");
+    let (_, requests) = t.sync(
+        merged(),
+        vec![
+            page(
+                json!([row("g9", "BEATEN", &s(T), &["steam-1"])]),
+                "d1",
+                false,
+            ),
+            results(vec![ack("g9", "BEATEN", &s(T), &["steam-1", "epic-A"])]),
+        ],
+    );
+    assert_eq!(
+        items(&requests[1]),
+        [sent(&["steam-1", "epic-A"], "BEATEN", T)]
+    );
+    // Back on u1, which has it all: nothing to send.
+    switch("u1");
+    let (_, requests) = t.sync(
+        merged(),
+        vec![page(
+            json!([row("g1", "BEATEN", &s(T), &["steam-1", "epic-A"])]),
+            "c1",
+            false,
+        )],
+    );
+    assert_eq!(requests.len(), 1);
+}
+
+#[test]
+fn a_pending_observation_goes_to_the_cards_game_as_history_only() {
+    let t = setup();
+    t.set(&["steam-1", "epic-A"], PlayStatus::Playing, T);
+    // The card's own game has a newer status; the local one becomes history there.
+    let (changed, requests) = t.sync(
+        vec![card(&["steam-1", "epic-A"])],
+        vec![
+            page(
+                json!([row("g1", "BEATEN", &s(T + 10), &["steam-1", "epic-A"])]),
+                "c1",
+                false,
+            ),
+            results(vec![ack(
+                "g1",
+                "BEATEN",
+                &s(T + 10),
+                &["steam-1", "epic-A"],
+            )]),
+        ],
+    );
+    assert_eq!(changed, 1);
+    assert_eq!(
+        items(&requests[1]),
+        [sent(&["steam-1", "epic-A"], "PLAYING", T)]
+    );
+    // Game Journal's status stays the card's: the history item never becomes current here.
+    assert_eq!(t.status("epic-A"), Some(format!("beaten:{}", T + 10)));
+    let agreed = t.row("steam-1").unwrap();
+    assert_eq!(
+        (agreed.status, agreed.at, agreed.pending),
+        (PlayStatus::Beaten, T + 10, None)
+    );
 }
 
 #[test]
@@ -978,7 +1099,9 @@ fn live_push_pull_and_regroup() {
         s.scope(&c).unwrap()
     };
     let agreed = |s: &Test, card: &str| row_of(&db::open(&s.db).unwrap(), &scope(s), card).unwrap();
-    let sync = |s: &Test, cards: Vec<Card>| tauri::async_runtime::block_on(s.sync_statuses(cards));
+    let sync = |s: &Test, cards: Vec<Card>| {
+        tauri::async_runtime::block_on(s.sync_statuses(cards, always()))
+    };
     let client = Client::new(
         &server,
         Some(crate::gamejournal::client::Token::new(token.clone())),
@@ -1010,7 +1133,10 @@ fn live_push_pull_and_regroup() {
     set(&a, &["custom-g2live"], PlayStatus::Dropped, t);
     let cards_a = || vec![merged(), card(&["gog-987650002"]), card(&["custom-g2live"])];
     assert_eq!(sync(&a, cards_a()), 0);
-    let first = agreed(&a, "steam-987650001").expect("the merged card was taken");
+    assert!(
+        agreed(&a, "steam-987650001").is_some(),
+        "the merged card was taken"
+    );
     assert!(agreed(&a, "gog-987650002").is_some());
     assert!(agreed(&a, "custom-g2live").is_none());
     assert!(a.synced_lately().is_some());
@@ -1066,7 +1192,7 @@ fn live_push_pull_and_regroup() {
     assert_eq!(get(&b, "gog-987650002"), backlog);
     assert_eq!(on_server("gog-987650002"), backlog);
 
-    // The twin goes on PC a: the Epic copy splits off with the card's last status and its cover.
+    // The twin goes on PC a: Game Journal keeps the link, so nothing moves, and a later status reaches both cards.
     let split = || {
         vec![
             card(&["steam-987650001"]),
@@ -1075,37 +1201,18 @@ fn live_push_pull_and_regroup() {
         ]
     };
     sync(&a, split());
-    let epic = agreed(&a, "epic-g2liveA").expect("the split Epic card was taken");
-    assert_ne!(epic.game_id, first.game_id);
-    // A Steam-only change on PC b stays off PC a's Epic card.
     set(
         &b,
         &["steam-987650001", "epic-g2liveA"],
         PlayStatus::Backlog,
         t + 400,
     );
-    sync(
-        &b,
-        vec![card(&["steam-987650001"]), card(&["epic-g2liveA"])],
-    );
-    set(&b, &["steam-987650001"], PlayStatus::Beaten, t + 500);
-    sync(
-        &b,
-        vec![card(&["steam-987650001"]), card(&["epic-g2liveA"])],
-    );
+    sync(&b, cards_b());
     sync(&a, split());
-    assert_eq!(
-        get(&a, "steam-987650001"),
-        Some(format!("beaten:{}", t + 500))
-    );
-    assert_eq!(
-        get(&a, "epic-g2liveA"),
-        Some(format!("backlog:{}", t + 400))
-    );
-    assert_eq!(
-        on_server("epic-g2liveA"),
-        Some(format!("backlog:{}", t + 400))
-    );
+    let backlog = Some(format!("backlog:{}", t + 400));
+    assert_eq!(get(&a, "steam-987650001"), backlog);
+    assert_eq!(get(&a, "epic-g2liveA"), backlog);
+    assert_eq!(on_server("epic-g2liveA"), backlog);
     // A cursor the server doesn't know: the feed starts over.
     {
         let conn = db::open(&a.db).unwrap();
@@ -1122,7 +1229,7 @@ fn live_push_pull_and_regroup() {
             .iter()
             .all(|r| !r.copy_keys.iter().any(|k| k.starts_with("custom-")))
     );
-    // PC a merges them again; a fresh PC with only the Epic copy edits it, and the merge holds.
+    // PC a merges them again; a fresh PC with only the Epic copy edits it through the link.
     set(
         &a,
         &["steam-987650001", "epic-g2liveA"],
