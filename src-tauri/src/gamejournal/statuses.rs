@@ -1,11 +1,12 @@
 //! Play status sync with Game Journal (`.superpowers/2026-11-30-gamejournal-sync.md`, "Statuses"). Each sync reads
-//! Game Journal's status feed into `gj_status_remote` (its latest status per copy key), gives every card Game
-//! Journal's status where that is as new or newer, then sends every card whose status or copy keys changed since
-//! the two last agreed (`gj_status_sync`). Game Journal keeps the stored status on a tie and compares milliseconds,
-//! so Guild takes its status whenever its time is not older; Guild's own times are whole seconds.
+//! Game Journal's status feed into `gj_status_remote` (each game's status and copy keys), gives every card Game
+//! Journal's status where that is as new or newer (`adopt`), then sends what Game Journal hasn't got yet: a card's
+//! new status, an observation an adopted status replaced before it went up, or a card whose copy keys changed. Game
+//! Journal keeps the stored status on a tie and compares milliseconds, so Guild takes its status whenever its time is
+//! not older; Guild's own times are whole seconds, and a status is identified by the time it was first sent.
 //!
-//! Everything is kept per account (`scope`: the server and the user id). Whatever applies an answer runs under the
-//! session's `life` lock for the generation that sent the request, so nothing lands after a log-out.
+//! Everything is kept per account (`scope`: the build, the server and the user id). Whatever applies an answer runs
+//! under the session's `life` lock for the generation that sent the request, so nothing lands after a log-out.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -14,20 +15,21 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use reqwest::Url;
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use super::client::{ApiError, Client, ItemResult, Separate, StatusPage};
-use super::{Credential, CredentialStore, Session, key, profile_key};
+use super::{Credential, CredentialStore, NS, Session, key, profile_key};
 use crate::cache::db;
 use crate::library::Error;
 use crate::msg::Msg;
-use crate::view::PlayStatus;
+use crate::view::{PlayStatus, parse_status};
 
 /// Items per `POST`, the server's limit.
 const BATCH: usize = 500;
-/// Seconds to wait on a 429 that doesn't say how long.
+/// Seconds to wait on a 429 that doesn't say how long, and the most any `Retry-After` is waited.
 const BUSY_WAIT: u64 = 60;
+const MAX_WAIT: u64 = 300;
 
 /// A library card as Game Journal sees it.
 pub struct Card {
@@ -43,6 +45,8 @@ pub struct Card {
 #[derive(Default)]
 pub struct Memory {
     wake: tokio::sync::Notify,
+    /// The log-in changed (`Session::bump`): a sync waiting on a rate limit stops.
+    changed: tokio::sync::Notify,
     /// Cards Game Journal asked to wait (a per-item `rate_limited`), by account and card, until when.
     held: Mutex<HashMap<(String, String), Instant>>,
     /// Sends Game Journal refused (`invalid_input`) since Guild started; one is tried again once its card changes or
@@ -52,6 +56,12 @@ pub struct Memory {
     absent: AtomicU64,
     /// The last complete sync's time, by generation.
     synced: Mutex<Option<(u64, i64)>>,
+}
+
+impl Memory {
+    pub(super) fn ended(&self) {
+        self.changed.notify_waiters();
+    }
 }
 
 fn feed_key() -> String {
@@ -85,17 +95,35 @@ fn json(value: &impl Serialize) -> String {
     serde_json::to_string(value).expect("plain data serializes")
 }
 
+type Observation = (PlayStatus, i64);
+
+fn observation(value: Option<String>) -> Option<Observation> {
+    parse_status(&value?)
+}
+
+fn spelled((status, at): Observation) -> String {
+    format!("{}:{at}", status.as_str())
+}
+
 /// What Guild and Game Journal last agreed on for a card.
 #[derive(Debug, Clone, PartialEq)]
 struct Row {
-    /// The copy keys Game Journal last took as this card; `None` when the card only ever took Game Journal's status
-    /// and its keys aren't grouped there yet.
+    /// The copy keys Game Journal last took as this card; `None` until it did, or once another card's push moved
+    /// one of them.
     keys: Option<Vec<String>>,
+    /// Game Journal's status for the card, as shown here.
     status: PlayStatus,
     at: i64,
+    /// The observation Game Journal last acknowledged, sent again as it was when only the keys change, so the server
+    /// sees the same observation.
+    sent: Option<Observation>,
+    /// A local observation an adopted status replaced before it went up; sent next, as history.
+    pending: Option<Observation>,
     game_id: Option<String>,
     separate: Vec<Separate>,
 }
+
+const ROW_COLUMNS: &str = "card, keys, status, at, sent, pending, game_id, separate";
 
 fn row_from(r: &rusqlite::Row) -> rusqlite::Result<(String, Option<Row>)> {
     let card: String = r.get(0)?;
@@ -108,9 +136,11 @@ fn row_from(r: &rusqlite::Row) -> rusqlite::Result<(String, Option<Row>)> {
             .and_then(|k| serde_json::from_str(&k).ok()),
         status,
         at: r.get(3).unwrap_or_default(),
-        game_id: r.get(4).ok().flatten(),
+        sent: observation(r.get(4).ok().flatten()),
+        pending: observation(r.get(5).ok().flatten()),
+        game_id: r.get(6).ok().flatten(),
         separate: r
-            .get::<_, Option<String>>(5)
+            .get::<_, Option<String>>(7)
             .ok()
             .flatten()
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -118,8 +148,6 @@ fn row_from(r: &rusqlite::Row) -> rusqlite::Result<(String, Option<Row>)> {
     });
     Ok((card, row))
 }
-
-const ROW_COLUMNS: &str = "card, keys, status, at, game_id, separate";
 
 fn rows(conn: &Connection, scope: &str) -> Result<HashMap<String, Row>, Error> {
     let mut stmt = conn.prepare(&format!(
@@ -135,20 +163,35 @@ fn rows(conn: &Connection, scope: &str) -> Result<HashMap<String, Row>, Error> {
     Ok(out)
 }
 
+fn row_of(conn: &Connection, scope: &str, card: &str) -> Result<Option<Row>, Error> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .query_row(
+            &format!("SELECT {ROW_COLUMNS} FROM gj_status_sync WHERE scope = ?1 AND card = ?2"),
+            [scope, card],
+            row_from,
+        )
+        .optional()?
+        .and_then(|(_, row)| row))
+}
+
 /// Saves the card's row; rows its other copies had as cards of their own go, so a copy that later leaves the card
 /// is sent again as its own.
 fn save_row(conn: &Connection, scope: &str, card: &Card, row: &Row) -> Result<(), Error> {
     conn.execute(
-        "INSERT INTO gj_status_sync (scope, card, keys, status, at, game_id, separate)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        "INSERT INTO gj_status_sync (scope, card, keys, status, at, sent, pending, game_id, separate)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(scope, card) DO UPDATE SET keys = excluded.keys, status = excluded.status,
-             at = excluded.at, game_id = excluded.game_id, separate = excluded.separate",
+             at = excluded.at, sent = excluded.sent, pending = excluded.pending, game_id = excluded.game_id,
+             separate = excluded.separate",
         params![
             scope,
             card.key,
             row.keys.as_ref().map(json),
             row.status.as_str(),
             row.at,
+            row.sent.map(spelled),
+            row.pending.map(spelled),
             row.game_id,
             (!row.separate.is_empty()).then(|| json(&row.separate)),
         ],
@@ -162,60 +205,81 @@ fn save_row(conn: &Connection, scope: &str, card: &Card, row: &Row) -> Result<()
     Ok(())
 }
 
-/// Game Journal's latest status for a copy key: its game's, at the time Game Journal stored it.
-#[derive(Debug, Clone, PartialEq)]
-struct Remote {
-    game_id: String,
-    status: PlayStatus,
-    at_ms: i64,
+/// `key` was taken into another card on Game Journal: cards that still count it as theirs send their keys again.
+fn unagree(conn: &Connection, scope: &str, card: &str, key: &str) -> Result<(), Error> {
+    conn.execute(
+        "UPDATE gj_status_sync SET keys = NULL
+         WHERE scope = ?1 AND card != ?2 AND keys LIKE ?4
+             AND EXISTS (SELECT 1 FROM json_each(gj_status_sync.keys) WHERE value = ?3)",
+        [scope, card, key, &format!("%{}%", json(&key))],
+    )?;
+    Ok(())
 }
 
-fn remotes(conn: &Connection, scope: &str) -> Result<HashMap<String, Remote>, Error> {
-    let mut stmt =
-        conn.prepare("SELECT key, game_id, status, at_ms FROM gj_status_remote WHERE scope = ?1")?;
+/// A game on Game Journal: its status, at the time it stored it, and its copy keys as the owner sees them.
+#[derive(Debug, Clone, PartialEq)]
+struct Game {
+    status: PlayStatus,
+    at_ms: i64,
+    keys: Vec<String>,
+    /// When this was learned, in order: the game a key was seen on last is where it is now.
+    seq: i64,
+}
+
+fn games(conn: &Connection, scope: &str) -> Result<HashMap<String, Game>, Error> {
+    let mut stmt = conn.prepare(
+        "SELECT game_id, key, status, at_ms, seq FROM gj_status_remote WHERE scope = ?1 ORDER BY game_id, key",
+    )?;
     let rows = stmt.query_map([scope], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, i64>(3)?,
+            r.get::<_, i64>(4)?,
         ))
     })?;
-    let mut out = HashMap::new();
+    let mut out: HashMap<String, Game> = HashMap::new();
     for row in rows {
-        let (key, game_id, status, at_ms) = row?;
+        let (game, key, status, at_ms, seq) = row?;
         if let Some(status) = local_status(&status) {
-            out.insert(
-                key,
-                Remote {
-                    game_id,
+            out.entry(game)
+                .or_insert_with(|| Game {
                     status,
                     at_ms,
-                },
-            );
+                    keys: Vec::new(),
+                    seq,
+                })
+                .keys
+                .push(key);
         }
     }
     Ok(out)
 }
 
-/// Stores a game's status under its copy keys, which replace the keys it had.
-fn remember(conn: &Connection, scope: &str, remote: &Remote, keys: &[String]) -> Result<(), Error> {
+/// Stores a game's status and copy keys, replacing what was known of that game.
+fn remember(
+    conn: &Connection,
+    scope: &str,
+    game_id: &str,
+    status: PlayStatus,
+    at_ms: i64,
+    keys: &[String],
+) -> Result<(), Error> {
     conn.execute(
         "DELETE FROM gj_status_remote WHERE scope = ?1 AND game_id = ?2",
-        [scope, &remote.game_id],
+        [scope, game_id],
+    )?;
+    let seq: i64 = conn.query_row(
+        "SELECT coalesce(max(seq), 0) + 1 FROM gj_status_remote WHERE scope = ?1",
+        [scope],
+        |r| r.get(0),
     )?;
     for key in keys {
         conn.execute(
-            "INSERT INTO gj_status_remote (scope, key, game_id, status, at_ms) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(scope, key) DO UPDATE SET game_id = excluded.game_id, status = excluded.status,
-                 at_ms = excluded.at_ms",
-            params![
-                scope,
-                key,
-                remote.game_id,
-                remote.status.as_str(),
-                remote.at_ms
-            ],
+            "INSERT OR REPLACE INTO gj_status_remote (scope, game_id, key, status, at_ms, seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![scope, game_id, key, status.as_str(), at_ms, seq],
         )?;
     }
     Ok(())
@@ -236,38 +300,82 @@ fn iso(at: i64) -> String {
 }
 
 /// The card's status: the one set last across its copies, a tie going to the smallest key (`view::newest_status`).
-fn newest(rows: Vec<(&str, PlayStatus, i64)>) -> Option<(PlayStatus, i64)> {
-    rows.into_iter()
+fn local(statuses: &HashMap<String, (PlayStatus, i64)>, card: &Card) -> Option<Observation> {
+    card.keys
+        .iter()
+        .filter_map(|k| statuses.get(k).map(|&(s, at)| (k, s, at)))
         .min_by_key(|&(k, _, at)| (Reverse(at), k))
         .map(|(_, s, at)| (s, at))
 }
 
-/// Game Journal's newest status among the card's copies.
-fn remote_for<'a>(card: &Card, remote: &'a HashMap<String, Remote>) -> Option<&'a Remote> {
-    card.keys
-        .iter()
-        .filter_map(|k| remote.get(k))
-        .min_by_key(|r| (Reverse(r.at_ms), &r.game_id))
+/// Game Journal's games by copy key; a key can sit on two games until the older one's feed row comes again.
+fn by_key(games: &HashMap<String, Game>) -> HashMap<&str, Vec<&str>> {
+    let mut out: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (id, game) in games {
+        for key in &game.keys {
+            out.entry(key).or_default().push(id);
+        }
+    }
+    out
 }
 
-/// Game Journal holds the card as it is: every copy on one game, and no other card's copy on that game.
+/// Where each copy key is on Game Journal now: the game it was seen on last.
+fn homes(games: &HashMap<String, Game>) -> HashMap<&str, &str> {
+    let mut out: HashMap<&str, (&str, i64)> = HashMap::new();
+    for (id, game) in games {
+        for key in &game.keys {
+            let slot = out.entry(key).or_insert((id, game.seq));
+            if game.seq > slot.1 {
+                *slot = (id, game.seq);
+            }
+        }
+    }
+    out.into_iter().map(|(k, (id, _))| (k, id)).collect()
+}
+
+/// Game Journal's newest status among the games holding the card's copies.
+fn newest_game<'a>(
+    card: &Card,
+    games: &'a HashMap<String, Game>,
+    keys: &HashMap<&str, Vec<&str>>,
+) -> Option<(&'a str, &'a Game)> {
+    card.keys
+        .iter()
+        .filter_map(|k| keys.get(k.as_str()))
+        .flatten()
+        .map(|id| games.get_key_value(*id).expect("indexed from games"))
+        .min_by_key(|(id, g)| (Reverse(g.at_ms), *id))
+        .map(|(id, g)| (id.as_str(), g))
+}
+
+/// Game Journal holds the card as it is: every copy is on one game now, and no other card's copy is. `residents`
+/// lists each game's keys by `homes`.
 fn grouped(
     card: &Card,
-    remote: &HashMap<String, Remote>,
+    homes: &HashMap<&str, &str>,
+    residents: &HashMap<&str, Vec<&str>>,
     owners: &HashMap<&str, &str>,
-    games: &HashMap<&str, Vec<&str>>,
 ) -> bool {
-    let mut of = card
-        .keys
-        .iter()
-        .map(|k| remote.get(k).map(|r| r.game_id.as_str()));
-    let Some(Some(game)) = of.next() else {
+    let Some(&game) = homes.get(card.keys[0].as_str()) else {
         return false;
     };
-    of.all(|g| g == Some(game))
-        && games[game]
+    card.keys
+        .iter()
+        .all(|k| homes.get(k.as_str()) == Some(&game))
+        && residents[game]
             .iter()
-            .all(|k| owners.get(k).is_none_or(|&owner| owner == card.key))
+            .all(|k| owners.get(k).is_none_or(|&o| o == card.key))
+}
+
+/// The feed contradicts a merge Game Journal acknowledged: the card's copies (but those kept on their own game) are
+/// all known there and no game holds them together.
+fn merge_undone(keys: &[String], separate: &[Separate], homes: &HashMap<&str, &str>) -> bool {
+    let joined: Vec<Option<&&str>> = keys
+        .iter()
+        .filter(|k| !separate.iter().any(|s| &s.key == *k))
+        .map(|k| homes.get(k.as_str()))
+        .collect();
+    joined.len() > 1 && joined.iter().all(Option::is_some) && joined.iter().any(|g| *g != joined[0])
 }
 
 /// Game Journal keeps an Epic cover only from its own CDN.
@@ -291,15 +399,16 @@ struct Item {
     epic_cover: Option<String>,
 }
 
-/// A card to push: its index in the cards, and the status sent.
+/// A card to push: its index in the cards, and the observation sent.
 struct Due {
     card: usize,
-    status: PlayStatus,
-    at: i64,
+    sent: Observation,
+    /// It is the row's `pending` observation.
+    pending: bool,
     epic_cover: Option<String>,
 }
 
-fn refusal(scope: &str, card: &Card, status: PlayStatus, at: i64) -> String {
+fn refusal(scope: &str, card: &Card, (status, at): Observation) -> String {
     format!("{scope}\n{}\n{}:{at}", card.keys.join(" "), status.as_str())
 }
 
@@ -347,6 +456,49 @@ impl From<Error> for Stop {
     }
 }
 
+/// The cards Game Journal hasn't got as they are, and how many were held back (asked to wait, or refused).
+fn due(memory: &Memory, conn: &Connection, pass: &Pass) -> Result<(Vec<Due>, usize), Error> {
+    let statuses = db::lists(conn)?.status;
+    let agreed = rows(conn, &pass.scope)?;
+    let now = Instant::now();
+    let mut held = memory.held.lock().unwrap_or_else(|e| e.into_inner());
+    held.retain(|_, until| *until > now);
+    let refused = memory.refused.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut due, mut blocked) = (Vec::new(), 0);
+    for (i, card) in pass.cards.iter().enumerate() {
+        let Some(mine) = local(&statuses, card) else {
+            continue;
+        };
+        let row = agreed.get(&card.key);
+        let (sent, pending) = match row {
+            None => (mine, false),
+            Some(Row {
+                pending: Some(p), ..
+            }) => (*p, true),
+            Some(r) if mine != (r.status, r.at) => (mine, false),
+            Some(r) if r.keys.as_ref() != Some(&card.keys) => (r.sent.unwrap_or(mine), false),
+            Some(_) => continue,
+        };
+        if refused.contains(&refusal(&pass.scope, card, sent))
+            || held.contains_key(&(pass.scope.clone(), card.key.clone()))
+        {
+            blocked += 1;
+            continue;
+        }
+        let first = row.is_none_or(|r| r.keys.is_none());
+        let epic_only = matches!(card.keys.as_slice(), [k] if k.starts_with("epic-"));
+        due.push(Due {
+            card: i,
+            sent,
+            pending,
+            epic_cover: (first && epic_only)
+                .then(|| card.epic_cover.as_deref().and_then(epic_cover))
+                .flatten(),
+        });
+    }
+    Ok((due, blocked))
+}
+
 impl<S: CredentialStore> Session<S> {
     /// Asks for a status sync soon (`woken`).
     pub fn wake_statuses(&self) {
@@ -371,10 +523,10 @@ impl<S: CredentialStore> Session<S> {
                 .is_none()
     }
 
-    /// The account the status sync state belongs to: the server and the user id from `GET /me`.
+    /// The account the status sync state belongs to: the build, the server and the user id from `GET /me`.
     fn scope(&self, credential: &Credential) -> Option<String> {
         Some(format!(
-            "{} {}",
+            "{NS}|{} {}",
             credential.origin,
             self.profile(credential)?.id
         ))
@@ -405,30 +557,54 @@ impl<S: CredentialStore> Session<S> {
         }
     }
 
+    /// Waits out a rate limit (at most `MAX_WAIT`), ending at once when the log-in changes.
+    async fn hold_off(&self, generation: u64, seconds: Option<u64>) -> Result<(), Stop> {
+        let changed = self.statuses.changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        self.current(generation)?;
+        let pause = Duration::from_secs(seconds.unwrap_or(BUSY_WAIT).min(MAX_WAIT));
+        tokio::select! {
+            () = tokio::time::sleep(pause) => self.current(generation),
+            () = changed => Err(Stop::Stale),
+        }
+    }
+
     /// Runs `f` in one write transaction, only while `generation` is still the session's: holding `life` keeps a
-    /// log-out from landing in between.
+    /// log-out from landing in between. `life` is let go while another writer holds the database.
     fn apply<T>(
         &self,
         generation: u64,
         f: impl FnOnce(&Transaction) -> Result<T, Error>,
     ) -> Result<T, Stop> {
-        let life = self.life();
-        if *life != generation {
-            return Err(Stop::Stale);
-        }
         let mut conn = self.conn()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(Error::from)?;
-        let out = f(&tx)?;
-        tx.commit().map_err(Error::from)?;
-        drop(life);
-        Ok(out)
+        conn.busy_timeout(Duration::ZERO).map_err(Error::from)?;
+        for attempt in 0.. {
+            let life = self.life();
+            if *life != generation {
+                return Err(Stop::Stale);
+            }
+            match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+                Ok(tx) => {
+                    let out = f(&tx)?;
+                    tx.commit().map_err(Error::from)?;
+                    return Ok(out);
+                }
+                Err(rusqlite::Error::SqliteFailure(e, _))
+                    if e.code == ErrorCode::DatabaseBusy && attempt < 100 =>
+                {
+                    drop(life);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => return Err(Error::from(e).into()),
+            }
+        }
+        unreachable!("the loop returns")
     }
 
-    /// One status sync while logged in. Quiet: a failure is logged and ends the run, and a 401 logs out. Returns how
-    /// many cards' local status changed.
-    pub async fn sync_statuses(self: &Arc<Self>, cards: Vec<Card>) -> usize {
+    /// One status sync while logged in. `push` false only reads (Guild's grouping isn't settled yet). Quiet: a failure
+    /// is logged and ends the run, and a 401 logs out. Returns how many cards' local status changed.
+    pub async fn sync_statuses(self: &Arc<Self>, cards: Vec<Card>, push: bool) -> usize {
         let (generation, credential) = self.run(Self::snapshot).await;
         let credential = match credential {
             Ok(Some(c)) => c,
@@ -443,7 +619,7 @@ impl<S: CredentialStore> Session<S> {
         };
         let scope = {
             let c = credential.clone();
-            // No profile for this log-in yet: Settings' `GET /me` brings it.
+            // No profile for this log-in yet: `refresh` wakes the sync once it has one.
             let Some(scope) = self.run(move |s| s.scope(&c)).await else {
                 return 0;
             };
@@ -468,21 +644,24 @@ impl<S: CredentialStore> Session<S> {
             scope,
             cards,
         });
-        let taken = match self.pull(&pass, &client).await {
+        let adopted = match self.pull(&pass, &client).await {
             Ok(()) => {
                 let p = Arc::clone(&pass);
-                self.run(move |s| s.apply(p.generation, |tx| take(tx, &p)))
+                self.run(move |s| s.apply(p.generation, |tx| adopt(tx, &p)))
                     .await
             }
             Err(stop) => Err(stop),
         };
-        let taken = match taken {
-            Ok(taken) => taken,
+        let adopted = match adopted {
+            Ok(adopted) => adopted,
             Err(stop) => {
                 self.stopped_sync(generation, stop).await;
                 return 0;
             }
         };
+        if !push {
+            return adopted;
+        }
         let mut pushed = Pushed::default();
         let result = self.push(&pass, &client, &mut pushed).await;
         if pushed.refused > 0 {
@@ -492,33 +671,39 @@ impl<S: CredentialStore> Session<S> {
             );
         }
         match result {
-            Ok(()) if pushed.left == 0 => {
+            Ok(()) if pushed.left == 0 && pushed.refused == 0 => {
                 let now = crate::library::unix_now();
                 let p = Arc::clone(&pass);
+                // Complete only when nothing waits: no card held back, and no edit made while the answers came.
                 let saved = self
                     .run(move |s| {
                         s.apply(p.generation, |tx| {
+                            let (due, blocked) = due(&s.statuses, tx, &p)?;
+                            if !due.is_empty() || blocked > 0 {
+                                return Ok(false);
+                            }
                             let mut f = feed(tx, &p.scope)?;
                             f.synced = Some(now);
-                            save_feed(tx, &f)
+                            save_feed(tx, &f).map(|()| true)
                         })
                     })
                     .await;
                 match saved {
-                    Ok(()) => {
+                    Ok(true) => {
                         *self
                             .statuses
                             .synced
                             .lock()
                             .unwrap_or_else(|e| e.into_inner()) = Some((generation, now));
                     }
+                    Ok(false) => self.wake_statuses(),
                     Err(stop) => self.stopped_sync(generation, stop).await,
                 }
             }
             Ok(()) => {}
             Err(stop) => self.stopped_sync(generation, stop).await,
         }
-        taken + pushed.changed
+        adopted + pushed.changed
     }
 
     async fn stopped_sync(self: &Arc<Self>, generation: u64, stop: Stop) {
@@ -566,79 +751,27 @@ impl<S: CredentialStore> Session<S> {
                     since = None;
                 }
                 Err(ApiError::RateLimited { retry_after }) => {
-                    tokio::time::sleep(Duration::from_secs(retry_after.unwrap_or(BUSY_WAIT))).await;
+                    self.hold_off(pass.generation, retry_after).await?;
                 }
                 Err(e) => return Err(e.into()),
             }
         }
     }
 
-    /// The cards whose status or copy keys differ from what was last agreed, skipping those Game Journal asked to wait
-    /// for and sends it refused. Counts the ones held back in `pushed.left`.
-    fn due(&self, pass: &Pass, pushed: &mut Pushed) -> Result<Vec<Due>, Msg> {
-        let conn = self.conn()?;
-        let statuses = db::lists(&conn)?.status;
-        let agreed = rows(&conn, &pass.scope)?;
-        let now = Instant::now();
-        let mut held = self.statuses.held.lock().unwrap_or_else(|e| e.into_inner());
-        held.retain(|_, until| *until > now);
-        let refused = self
-            .statuses
-            .refused
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut due = Vec::new();
-        for (i, card) in pass.cards.iter().enumerate() {
-            let Some((status, at)) = newest(
-                card.keys
-                    .iter()
-                    .filter_map(|k| statuses.get(k).map(|&(s, at)| (k.as_str(), s, at)))
-                    .collect(),
-            ) else {
-                continue;
-            };
-            let row = agreed.get(&card.key);
-            if row.is_some_and(|r| {
-                r.keys.as_ref() == Some(&card.keys) && (r.status, r.at) == (status, at)
-            }) || refused.contains(&refusal(&pass.scope, card, status, at))
-            {
-                continue;
-            }
-            if held.contains_key(&(pass.scope.clone(), card.key.clone())) {
-                pushed.left += 1;
-                continue;
-            }
-            let first = row.is_none_or(|r| r.keys.is_none());
-            let epic_only = matches!(card.keys.as_slice(), [k] if k.starts_with("epic-"));
-            due.push(Due {
-                card: i,
-                status,
-                at,
-                epic_cover: (first && epic_only)
-                    .then(|| card.epic_cover.as_deref().and_then(epic_cover))
-                    .flatten(),
-            });
-        }
-        Ok(due)
-    }
-
-    /// Sends the changed cards, at most `BATCH` a request and one request at a time, and applies each batch's answers
-    /// in one transaction.
+    /// Sends the cards Game Journal hasn't got, at most `BATCH` a request and one request at a time, and applies each
+    /// batch's answers in one transaction.
     async fn push(
         self: &Arc<Self>,
         pass: &Arc<Pass>,
         client: &Client,
         pushed: &mut Pushed,
     ) -> Result<(), Stop> {
-        let (due, left) = {
+        let (due, blocked) = {
             let p = Arc::clone(pass);
-            self.run(move |s| {
-                let mut pushed = Pushed::default();
-                s.due(&p, &mut pushed).map(|due| (due, pushed.left))
-            })
-            .await?
+            self.run(move |s| Ok::<_, Msg>(due(&s.statuses, &s.conn()?, &p)?))
+                .await?
         };
-        pushed.left += left;
+        pushed.left += blocked;
         let mut due = due.into_iter().peekable();
         while due.peek().is_some() {
             let batch: Vec<Due> = due.by_ref().take(BATCH).collect();
@@ -646,8 +779,8 @@ impl<S: CredentialStore> Session<S> {
                 .iter()
                 .map(|d| Item {
                     copy_keys: pass.cards[d.card].keys.clone(),
-                    status: d.status.as_str().to_ascii_uppercase(),
-                    at: iso(d.at),
+                    status: d.sent.0.as_str().to_ascii_uppercase(),
+                    at: iso(d.sent.1),
                     epic_cover: d.epic_cover.clone(),
                 })
                 .collect();
@@ -656,8 +789,7 @@ impl<S: CredentialStore> Session<S> {
                 match client.push_statuses(&items).await {
                     Ok(results) => break results,
                     Err(ApiError::RateLimited { retry_after }) => {
-                        tokio::time::sleep(Duration::from_secs(retry_after.unwrap_or(BUSY_WAIT)))
-                            .await;
+                        self.hold_off(pass.generation, retry_after).await?;
                     }
                     Err(e) => return Err(e.into()),
                 }
@@ -682,6 +814,7 @@ impl<S: CredentialStore> Session<S> {
         batch: &[Due],
         results: Vec<ItemResult>,
     ) -> Result<Pushed, Error> {
+        let statuses = db::lists(tx)?.status;
         let mut out = Pushed::default();
         for (due, result) in batch.iter().zip(results) {
             let card = &pass.cards[due.card];
@@ -690,23 +823,31 @@ impl<S: CredentialStore> Session<S> {
                 ItemResult::Failed { error } => {
                     match error.code.as_str() {
                         "rate_limited" => {
-                            let wait = Duration::from_secs(error.retry_after.unwrap_or(BUSY_WAIT));
+                            let wait = error.retry_after.unwrap_or(BUSY_WAIT);
                             self.statuses
                                 .held
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .insert(
                                     (pass.scope.clone(), card.key.clone()),
-                                    Instant::now() + wait,
+                                    Instant::now() + Duration::from_secs(wait),
                                 );
                             out.left += 1;
+                        }
+                        // History only: dropped, so it never holds back the card's later edits.
+                        "invalid_input" if due.pending => {
+                            tx.execute(
+                                "UPDATE gj_status_sync SET pending = NULL WHERE scope = ?1 AND card = ?2",
+                                [&pass.scope, &card.key],
+                            )?;
+                            out.refused += 1;
                         }
                         "invalid_input" => {
                             self.statuses
                                 .refused
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .insert(refusal(&pass.scope, card, due.status, due.at));
+                                .insert(refusal(&pass.scope, card, due.sent));
                             out.refused += 1;
                         }
                         code => {
@@ -728,17 +869,26 @@ impl<S: CredentialStore> Session<S> {
                 continue;
             };
             let winner = (status, at_ms.div_euclid(1000));
-            let local = newest(db::statuses(tx, &card.keys)?);
-            if winner != (due.status, due.at) && local == Some((due.status, due.at)) {
+            if winner != due.sent && !due.pending && local(&statuses, card) == Some(due.sent) {
                 db::write_status(tx, &card.keys, winner.0, winner.1)?;
                 out.changed += 1;
             }
-            let remote = Remote {
-                game_id: taken.game_id.clone(),
+            let before = row_of(tx, &pass.scope, &card.key)?;
+            let moved: Vec<&String> = match before.as_ref().and_then(|b| b.keys.as_ref()) {
+                Some(old) => card.keys.iter().filter(|k| !old.contains(k)).collect(),
+                None => card.keys.iter().collect(),
+            };
+            for key in moved {
+                unagree(tx, &pass.scope, &card.key, key)?;
+            }
+            remember(
+                tx,
+                &pass.scope,
+                &taken.game_id,
                 status,
                 at_ms,
-            };
-            remember(tx, &pass.scope, &remote, &taken.copy_keys)?;
+                &taken.copy_keys,
+            )?;
             save_row(
                 tx,
                 &pass.scope,
@@ -747,6 +897,8 @@ impl<S: CredentialStore> Session<S> {
                     keys: Some(card.keys.clone()),
                     status: winner.0,
                     at: winner.1,
+                    sent: Some(due.sent),
+                    pending: before.and_then(|b| b.pending).filter(|_| !due.pending),
                     game_id: Some(taken.game_id),
                     separate: taken.separate,
                 },
@@ -756,10 +908,20 @@ impl<S: CredentialStore> Session<S> {
     }
 }
 
-/// Stores a feed page and its cursor. The first page of a full read replaces what was known.
+/// Stores a feed page and its cursor. The first page of a full read replaces what was known, and drops what this
+/// build kept for other accounts: theirs is read in full again if they come back.
 fn store(tx: &Transaction, scope: &str, fresh: bool, page: StatusPage) -> Result<(), Error> {
     if fresh {
         tx.execute("DELETE FROM gj_status_remote WHERE scope = ?1", [scope])?;
+        let build = format!("{NS}|");
+        for table in ["gj_status_remote", "gj_status_sync"] {
+            tx.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE scope != ?1 AND substr(scope, 1, length(?2)) = ?2"
+                ),
+                [scope, &build],
+            )?;
+        }
     }
     for row in page.statuses {
         let (Some(status), Some(at_ms)) = (local_status(&row.status), millis(&row.at)) else {
@@ -769,12 +931,7 @@ fn store(tx: &Transaction, scope: &str, fresh: bool, page: StatusPage) -> Result
             );
             continue;
         };
-        let remote = Remote {
-            game_id: row.game_id,
-            status,
-            at_ms,
-        };
-        remember(tx, scope, &remote, &row.copy_keys)?;
+        remember(tx, scope, &row.game_id, status, at_ms, &row.copy_keys)?;
     }
     let mut f = feed(tx, scope)?;
     f.cursor = Some(page.cursor);
@@ -782,65 +939,67 @@ fn store(tx: &Transaction, scope: &str, fresh: bool, page: StatusPage) -> Result
 }
 
 /// Gives each card Game Journal's newest status for its copies where that isn't older than the local one (a tie goes
-/// to Game Journal, as on the server), and records it as agreed. Returns how many cards changed.
-fn take(tx: &Transaction, pass: &Pass) -> Result<usize, Error> {
-    let remote = remotes(tx, &pass.scope)?;
+/// to Game Journal, as on the server), keeping a local observation it replaces before that went up. Also drops
+/// acknowledged merges the feed no longer shows. Returns how many cards changed.
+fn adopt(tx: &Transaction, pass: &Pass) -> Result<usize, Error> {
+    let games = games(tx, &pass.scope)?;
+    let by_key = by_key(&games);
+    let homes = homes(&games);
+    let mut residents: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (key, game) in &homes {
+        residents.entry(game).or_default().push(key);
+    }
     let agreed = rows(tx, &pass.scope)?;
+    let statuses = db::lists(tx)?.status;
     let owners: HashMap<&str, &str> = pass
         .cards
         .iter()
         .flat_map(|c| c.keys.iter().map(|k| (k.as_str(), c.key.as_str())))
         .collect();
-    let mut games: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (key, r) in &remote {
-        games.entry(&r.game_id).or_default().push(key);
-    }
-    let mut taken = 0;
+    let mut adopted = 0;
     for card in &pass.cards {
-        let Some(r) = remote_for(card, &remote) else {
-            continue;
-        };
-        let local = newest(db::statuses(tx, &card.keys)?);
-        if local.is_some_and(|(_, at)| r.at_ms < at * 1000) {
-            continue;
-        }
-        let theirs = (r.status, r.at_ms.div_euclid(1000));
-        if local != Some(theirs) {
-            db::write_status(tx, &card.keys, theirs.0, theirs.1)?;
-            taken += 1;
-        }
         let before = agreed.get(&card.key);
-        let row = Row {
-            // Not grouped there yet: the next push sends the card's keys.
-            keys: before
-                .and_then(|b| b.keys.clone())
-                .or_else(|| grouped(card, &remote, &owners, &games).then(|| card.keys.clone())),
-            status: theirs.0,
-            at: theirs.1,
-            game_id: before
-                .and_then(|b| b.game_id.clone())
-                .or_else(|| Some(r.game_id.clone())),
-            separate: before.map(|b| b.separate.clone()).unwrap_or_default(),
-        };
-        if before != Some(&row) {
-            save_row(tx, &pass.scope, card, &row)?;
+        let mut row = before.cloned();
+        if let Some(r) = row.as_mut()
+            && r.keys
+                .as_ref()
+                .is_some_and(|k| merge_undone(k, &r.separate, &homes))
+        {
+            r.keys = None;
+        }
+        let mine = local(&statuses, card);
+        if let Some((game_id, game)) = newest_game(card, &games, &by_key)
+            && mine.is_none_or(|(_, at)| game.at_ms >= at * 1000)
+        {
+            let theirs = (game.status, game.at_ms.div_euclid(1000));
+            let unsent = mine.filter(|&m| {
+                row.as_ref()
+                    .is_none_or(|r| m != (r.status, r.at) && Some(m) != r.sent)
+            });
+            if mine != Some(theirs) {
+                db::write_status(tx, &card.keys, theirs.0, theirs.1)?;
+                adopted += 1;
+            }
+            let r = row.get_or_insert_with(|| Row {
+                // Not grouped there yet: the next push sends the card's keys.
+                keys: grouped(card, &homes, &residents, &owners).then(|| card.keys.clone()),
+                status: theirs.0,
+                at: theirs.1,
+                sent: None,
+                pending: None,
+                game_id: Some(game_id.to_string()),
+                separate: Vec::new(),
+            });
+            (r.status, r.at) = theirs;
+            r.pending = unsent.filter(|&u| u != theirs).or(r.pending);
+        }
+        if let Some(r) = &row
+            && before != Some(r)
+        {
+            save_row(tx, &pass.scope, card, r)?;
         }
     }
-    Ok(taken)
-}
-
-/// One card's row, for tests.
-#[cfg(test)]
-fn row_of(conn: &Connection, scope: &str, card: &str) -> Option<Row> {
-    use rusqlite::OptionalExtension;
-    conn.query_row(
-        &format!("SELECT {ROW_COLUMNS} FROM gj_status_sync WHERE scope = ?1 AND card = ?2"),
-        [scope, card],
-        row_from,
-    )
-    .optional()
-    .unwrap()
-    .and_then(|(_, row)| row)
+    Ok(adopted)
 }
 
 #[cfg(test)]

@@ -99,28 +99,32 @@ const STEPS: &[&str] = &[
     INSERT INTO game_prefs (key, name, value)
         SELECT key, 'gog_save_ts', json FROM info WHERE kind = 'gog-save-ts';
     DELETE FROM info WHERE kind IN ('cloud-saves-sync', 'gog-save-ts');",
-    // 7: Game Journal status sync, per account (`scope`: the server and the user id; `gamejournal::statuses`). Per
-    // card: the copy keys Game Journal last took as that card (NULL until grouped there), the status and whole-second
-    // time both sides last agreed on, and the server's games for it. Per copy key: Game Journal's latest status from
-    // its feed, kept until a card holds that key.
+    // 7: Game Journal status sync, per account (`scope`: the build, the server and the user id;
+    // `gamejournal::statuses`). Per card: the copy keys Game Journal last took as that card (NULL until it did), its
+    // status there, the observation it last acknowledged, and one an adopted status replaced before it went up. Per
+    // game: Game Journal's status and copy keys from its feed and answers, `seq` counting the order they came in.
     "CREATE TABLE gj_status_sync (
         scope TEXT NOT NULL,
         card TEXT NOT NULL,
         keys TEXT,
         status TEXT NOT NULL,
         at INTEGER NOT NULL,
+        sent TEXT,
+        pending TEXT,
         game_id TEXT,
         separate TEXT,
         PRIMARY KEY (scope, card)
     );
     CREATE TABLE gj_status_remote (
         scope TEXT NOT NULL,
-        key TEXT NOT NULL,
         game_id TEXT NOT NULL,
+        key TEXT NOT NULL,
         status TEXT NOT NULL,
         at_ms INTEGER NOT NULL,
-        PRIMARY KEY (scope, key)
-    );",
+        seq INTEGER NOT NULL,
+        PRIMARY KEY (scope, game_id, key)
+    );
+    CREATE INDEX gj_status_remote_seq ON gj_status_remote (scope, seq);",
 ];
 
 /// Opens the database and brings its schema up to date. Every connection goes through here.
@@ -919,7 +923,7 @@ mod tests {
         assert_eq!(
             columns(&conn, "gj_status_sync"),
             [
-                "scope", "card", "keys", "status", "at", "game_id", "separate"
+                "scope", "card", "keys", "status", "at", "sent", "pending", "game_id", "separate"
             ]
         );
         set_pref(&conn, "epic-A", "cloud_saves", Some("on")).unwrap();
@@ -1340,7 +1344,7 @@ mod tests {
         assert_eq!(setting(&conn, "sort").unwrap().as_deref(), Some("title"));
         assert_eq!(
             columns(&conn, "gj_status_remote"),
-            ["scope", "key", "game_id", "status", "at_ms"]
+            ["scope", "game_id", "key", "status", "at_ms", "seq"]
         );
         let empty: i64 = conn
             .query_row("SELECT count(*) FROM gj_status_sync", [], |r| r.get(0))

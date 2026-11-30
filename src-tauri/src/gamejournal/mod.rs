@@ -217,6 +217,7 @@ impl<S: CredentialStore> Session<S> {
     fn bump(&self, life: &mut u64) {
         *life += 1;
         self.generation.store(*life, Ordering::SeqCst);
+        self.statuses.ended();
     }
 
     fn conn(&self) -> Result<Connection, Msg> {
@@ -694,6 +695,8 @@ impl<S: CredentialStore> Session<S> {
                     s.save_profile(generation, &id, &me, jpeg);
                 })
                 .await;
+                // The status sync waits for the profile, which names the account.
+                self.wake_statuses();
             }
             Err(ApiError::Unauthorized) => {
                 if let Err(e) = self.run(move |s| s.lose(generation)).await {
