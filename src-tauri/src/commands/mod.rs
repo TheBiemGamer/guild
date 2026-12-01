@@ -5,6 +5,7 @@ pub mod custom;
 pub mod game;
 pub mod gamejournal;
 pub mod install;
+pub mod journal;
 pub mod library;
 pub mod lists;
 pub mod settings;

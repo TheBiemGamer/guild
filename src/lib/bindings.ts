@@ -144,6 +144,13 @@ export const commands = {
 	/**  The games stay in the library. */
 	deleteCollection: (id: number) => __TAURI_INVOKE<null>("delete_collection", { id }),
 	setInCollection: (key: string, id: number, on: boolean) => __TAURI_INVOKE<null>("set_in_collection", { key, id, on }),
+	journal: (key: string) => __TAURI_INVOKE<JournalView>("journal", { key }),
+	/**  A new entry when `id` is null, else an edit of that entry. */
+	saveJournalEntry: (key: string, id: string | null, fields: EntryFields) => __TAURI_INVOKE<JournalView>("save_journal_entry", { key, id, fields }),
+	deleteJournalEntry: (key: string, id: string) => __TAURI_INVOKE<JournalView>("delete_journal_entry", { key, id }),
+	/**  A new review when `id` is null, else an edit of the card's review. */
+	saveReview: (key: string, id: string | null, fields: ReviewFields) => __TAURI_INVOKE<JournalView>("save_review", { key, id, fields }),
+	deleteReview: (key: string, id: string) => __TAURI_INVOKE<JournalView>("delete_review", { key, id }),
 	/**  Opens Epic's login window, hands the code to Legendary, then loads the Epic library. */
 	epicLogIn: () => __TAURI_INVOKE<null>("epic_log_in"),
 	dismissEpicNotice: () => __TAURI_INVOKE<void>("dismiss_epic_notice"),
@@ -453,6 +460,17 @@ export type DlcSize = {
 	diskBytes: number | null,
 };
 
+export type EntryFields = {
+	title: string | null,
+	body: string,
+	/**  Any time on the day played, in unix seconds; stored as that day's UTC midnight. */
+	playedAt: number | null,
+	durationMinutes: number | null,
+	mood: string | null,
+	spoilerLevel: SpoilerLevel,
+	visibility: Visibility,
+};
+
 export type Featured = {
 	key: string,
 	/**  The copy key Play uses. */
@@ -551,6 +569,32 @@ export type InstallPlan = {
 	/**  GOG on Linux with a native build: both builds; `build` is the one the sizes are for. */
 	builds: Build[],
 	build: Build | null,
+};
+
+export type JournalEntry = {
+	id: string,
+	title: string | null,
+	body: string,
+	/**  The day played, as that day's UTC midnight in unix seconds. */
+	playedAt: number | null,
+	durationMinutes: number | null,
+	mood: string | null,
+	spoilerLevel: SpoilerLevel,
+	visibility: Visibility,
+	/**  Unix ms; never changes. */
+	writtenAt: number,
+	/**  Unix ms. */
+	editedAt: number,
+};
+
+/**  A card's Journal tab. */
+export type JournalView = {
+	/**  Newest first by the day played (else the day written), then by when written. */
+	entries: JournalEntry[],
+	/**  The review on the card's target key, which Guild edits. */
+	review: Review | null,
+	/**  Reviews on the card's other keys, shown read-only. */
+	others: Review[],
 };
 
 /**  The answer to a cloud save conflict. */
@@ -703,6 +747,32 @@ export type ReleaseView = {
 	installed: boolean,
 };
 
+export type Review = {
+	id: string,
+	title: string | null,
+	body: string,
+	/**  0–10 in steps of 0.1. */
+	rating: number | null,
+	containsSpoilers: boolean,
+	visibility: Visibility,
+	status: ReviewStatus,
+	/**  Unix ms. */
+	publishedAt: number | null,
+	/**  Unix ms. */
+	editedAt: number,
+};
+
+export type ReviewFields = {
+	title: string | null,
+	body: string,
+	rating: number | null,
+	containsSpoilers: boolean,
+	visibility: Visibility,
+	status: ReviewStatus,
+};
+
+export type ReviewStatus = "draft" | "published";
+
 /**
  *  Windows games on Linux, for Settings: whether umu-launcher and winetricks are found, the Proton builds found
  *  (newest first) and the one chosen in Settings (none is the newest).
@@ -799,6 +869,9 @@ export type Sort = "title" | "lastPlayed" |
 /**  Was `playtime`; the old name still parses. */
 "playtime" | "longestToBeat" | "shortestToBeat";
 
+/**  Major first: an entry whose level can't be read keeps its text hidden. */
+export type SpoilerLevel = "major" | "none" | "minor";
+
 export type SteamDlc = {
 	id: string,
 	title: string,
@@ -857,6 +930,9 @@ export type ViewPrefs = {
 	updatedTo: string | null,
 	uiLanguage: string,
 };
+
+/**  Who sees it on Game Journal once uploaded. */
+export type Visibility = "private" | "unlisted" | "public";
 
 export type WineSizes = {
 	prefixes: DirSize[],

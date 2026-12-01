@@ -130,6 +130,41 @@ const STEPS: &[&str] = &[
         status TEXT NOT NULL,
         at INTEGER NOT NULL
     );",
+    // 8: the owner's journal entries and reviews (`cache::journal`), each on the copy key it was written for. Times
+    // in ms; `revision` stays NULL until Game Journal acknowledges a row, and `dirty` marks a local write not yet sent.
+    "CREATE TABLE journal_entries (
+        id TEXT PRIMARY KEY,
+        key TEXT NOT NULL,
+        title TEXT,
+        body TEXT NOT NULL,
+        played_at INTEGER,
+        duration_minutes INTEGER,
+        mood TEXT,
+        spoiler_level TEXT NOT NULL DEFAULT 'none',
+        visibility TEXT NOT NULL DEFAULT 'private',
+        written_at INTEGER NOT NULL,
+        edited_at INTEGER NOT NULL,
+        revision INTEGER,
+        deleted_at INTEGER,
+        dirty INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE INDEX journal_entries_key ON journal_entries (key);
+    CREATE TABLE reviews (
+        id TEXT PRIMARY KEY,
+        key TEXT NOT NULL,
+        title TEXT,
+        body TEXT NOT NULL,
+        rating REAL,
+        contains_spoilers INTEGER NOT NULL DEFAULT 0,
+        visibility TEXT NOT NULL DEFAULT 'private',
+        status TEXT NOT NULL DEFAULT 'draft',
+        published_at INTEGER,
+        edited_at INTEGER NOT NULL,
+        revision INTEGER,
+        deleted_at INTEGER,
+        dirty INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE INDEX reviews_key ON reviews (key);",
 ];
 
 /// Opens the database and brings its schema up to date. Every connection goes through here.
@@ -1353,6 +1388,85 @@ mod tests {
         );
         let empty: i64 = conn
             .query_row("SELECT count(*) FROM gj_status_sync", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(empty, 0);
+    }
+
+    #[test]
+    fn step_seven_file_gets_journal_and_reviews_and_keeps_its_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("library.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for step in &STEPS[..7] {
+                conn.execute_batch(step).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 7).unwrap();
+            set_pref(&conn, "steam-1", STATUS, Some("beaten:100")).unwrap();
+            conn.execute(
+                "INSERT INTO gj_status_origin (key, scope, status, at) VALUES ('steam-1', 's', 'beaten', 100)",
+                [],
+            )
+            .unwrap();
+        }
+        let conn = open(&path).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), STEPS.len());
+        assert_eq!(
+            pref(&conn, "steam-1", STATUS).unwrap().as_deref(),
+            Some("beaten:100")
+        );
+        let origins: i64 = conn
+            .query_row("SELECT count(*) FROM gj_status_origin", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(origins, 1);
+        assert_eq!(
+            columns(&conn, "journal_entries"),
+            [
+                "id",
+                "key",
+                "title",
+                "body",
+                "played_at",
+                "duration_minutes",
+                "mood",
+                "spoiler_level",
+                "visibility",
+                "written_at",
+                "edited_at",
+                "revision",
+                "deleted_at",
+                "dirty"
+            ]
+        );
+        assert_eq!(
+            columns(&conn, "reviews"),
+            [
+                "id",
+                "key",
+                "title",
+                "body",
+                "rating",
+                "contains_spoilers",
+                "visibility",
+                "status",
+                "published_at",
+                "edited_at",
+                "revision",
+                "deleted_at",
+                "dirty"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_fresh_file_has_journal_and_reviews() {
+        let conn = memory();
+        let empty: i64 = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM journal_entries) + (SELECT count(*) FROM reviews)",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(empty, 0);
     }
