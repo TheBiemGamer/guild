@@ -607,23 +607,28 @@ fn a_stop_during_the_poll_wait_ends_it_at_once() {
     let (origin, server) = serve(vec![code_answer()]);
     let id = session.reserve();
     let stopper = Arc::clone(&session);
-    let started = Instant::now();
+    // Timed from the stop, not the start: a slow CI runner spends its own time on the code request.
+    let stopped = Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let stopped_at = Arc::clone(&stopped);
     let result = tauri::async_runtime::block_on(session.log_in(
         id,
         Some(origin),
         |_| {},
         move |_| {
             let stopper = Arc::clone(&stopper);
+            let stopped_at = Arc::clone(&stopped_at);
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(200));
+                *stopped_at.lock().unwrap() = Some(Instant::now());
                 stopper.cancel(id);
             });
         },
     ));
     assert_eq!(result, Err(msg!(gameJournalLogInStopped)));
+    let since_stop = stopped.lock().unwrap().expect("stopped").elapsed();
     assert!(
-        started.elapsed() < Duration::from_millis(900),
-        "the 1 s wait was cut short"
+        since_stop < Duration::from_millis(700),
+        "the 1 s wait was cut short: {since_stop:?} after the stop"
     );
     server.join().unwrap();
 }
