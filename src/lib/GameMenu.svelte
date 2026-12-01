@@ -5,6 +5,7 @@
   import type { Listed } from './api'
   import { commands, type Collection, type PlayStatus } from './bindings'
   import { STATUSES } from './filters'
+  import { SCORE_MAX, starsLabel } from './format'
   import { t } from './i18n'
   import Check from './Check.svelte'
   import { keepOnBackForward } from './outside'
@@ -50,6 +51,9 @@
   let sub = $state<HTMLElement | null>(null)
   let subTrigger = $state<HTMLButtonElement>()
   let statusTrigger = $state<HTMLButtonElement>()
+  let scoreTrigger = $state<HTMLButtonElement>()
+  /** Highest first, then no score. */
+  const scores = [...Array.from({ length: SCORE_MAX }, (_, i) => String(SCORE_MAX - i)), 'none']
   let collections = $state<Collection[]>([])
   let naming = $state(false)
   let name = $state('')
@@ -241,6 +245,49 @@
                               {#snippet child({ props, checked })}
                                 <button {...props}>
                                   {t(`status.${s}`)}
+                                  {#if checked}<Check />{/if}
+                                </button>
+                              {/snippet}
+                            </DropdownMenu.RadioItem>
+                          {/each}
+                        </DropdownMenu.RadioGroup>
+                      </div>
+                    </div>
+                  {/snippet}
+                </DropdownMenu.SubContent>
+              </DropdownMenu.Sub>
+              <DropdownMenu.Sub>
+                <DropdownMenu.SubTrigger>
+                  {#snippet child({ props })}
+                    <button {...props} bind:this={scoreTrigger}>
+                      {t('menu.score')}<span class="more" aria-hidden="true">›</span>
+                    </button>
+                  {/snippet}
+                </DropdownMenu.SubTrigger>
+                <DropdownMenu.SubContent
+                  sideOffset={10}
+                  alignOffset={-6}
+                  collisionPadding={8}
+                  aria-label={t('menu.score')}
+                  escapeKeydownBehavior="close"
+                  onEscapeKeydown={() => scoreTrigger?.focus()}
+                  onInteractOutside={keepOnBackForward}
+                >
+                  {#snippet child({ props, wrapperProps })}
+                    <div {...wrapperProps}>
+                      <div {...props} class="menu sub">
+                        <DropdownMenu.RadioGroup
+                          value={String(game.score ?? 'none')}
+                          onValueChange={(v) => {
+                            const score = v === 'none' ? null : Number(v)
+                            if (score !== game.score) change(() => commands.setScore(game.key, score))
+                          }}
+                        >
+                          {#each scores as v (v)}
+                            <DropdownMenu.RadioItem value={v}>
+                              {#snippet child({ props, checked })}
+                                <button {...props}>
+                                  {v === 'none' ? t('score.none') : starsLabel(Number(v))}
                                   {#if checked}<Check />{/if}
                                 </button>
                               {/snippet}

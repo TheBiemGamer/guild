@@ -65,6 +65,7 @@
   import InstallPanel from './InstallPanel.svelte'
   import Journal from './Journal.svelte'
   import GameMenu from './GameMenu.svelte'
+  import ScoreStars from './ScoreStars.svelte'
   import LinkIcon, { linkNames } from './LinkIcon.svelte'
   import ChoiceMenu from './ChoiceMenu.svelte'
   import StoreIcon, { storeNames } from './StoreIcon.svelte'
@@ -424,6 +425,18 @@
       : busy,
   )
 
+  /** Shows the score at once; the library reload that follows brings the stored one. */
+  async function pickScore(score: number | null) {
+    if (!game) return
+    game.score = score
+    try {
+      await commands.setScore(game.key, score)
+    } catch (e) {
+      onerror(api.message(e))
+    }
+    onchanged()
+  }
+
   async function act(action: Action, key = copy!.key, options: ActOptions = {}) {
     confirming = false
     menuOpen = false
@@ -680,6 +693,7 @@
               <button class="glass round danger" onclick={confirmUninstall}>{t('detail.uninstall')}</button>
               <button class="glass round" bind:this={confirmCancel} onclick={keepUninstalled}>{t('common.cancel')}</button>
             {:else}
+              <ScoreStars score={game.score} onpick={pickScore} />
               <GameMenu
                 {game}
                 bind:open={menuOpen}

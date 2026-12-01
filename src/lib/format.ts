@@ -143,3 +143,37 @@ export function entryMeta(e: Pick<JournalEntry, 'playedAt' | 'writtenAt' | 'dura
   const day = dayLabel(e.playedAt ?? localDay(e.writtenAt))
   return [day, e.durationMinutes === null ? null : hoursMinutes(e.durationMinutes), e.mood].filter((s) => s).join(' · ')
 }
+
+/** A game's score is in half stars, 1–10 (5 stars); null is no score. The most there is: */
+export const SCORE_MAX = 10
+
+/** The score a click on star `star` (0–4) picks, its left half being half a star; picking the score shown clears it. */
+export function pickedScore(current: number | null, star: number, rightHalf: boolean): number | null {
+  const picked = star * 2 + (rightHalf ? 2 : 1)
+  return picked === current ? null : picked
+}
+
+/** The score after a key on the stars: arrows move half a star (below half a star is no score), Home is no score, End is
+ * 5 stars; undefined for any other key. */
+export function keyedScore(current: number | null, key: string): number | null | undefined {
+  const now = current ?? 0
+  const steps: Record<string, number> = { ArrowRight: now + 1, ArrowUp: now + 1, ArrowLeft: now - 1, ArrowDown: now - 1, Home: 0, End: SCORE_MAX }
+  if (!(key in steps)) return undefined
+  const next = Math.min(SCORE_MAX, Math.max(0, steps[key]))
+  return next === 0 ? null : next
+}
+
+/** How star `star` (0–4) is filled at this score. */
+export function starFill(score: number | null, star: number): 'full' | 'half' | 'empty' {
+  const left = (score ?? 0) - star * 2
+  return left >= 2 ? 'full' : left === 1 ? 'half' : 'empty'
+}
+
+/** A score in stars: "4.5" ("4,5" in Dutch), "5". */
+export const starsText = (score: number) => (score % 2 ? oneDecimal(score / 2) : String(score / 2))
+
+/** "Score 4.5 of 5", or "No score". */
+export const scoreLabel = (score: number | null) => (score === null ? t('score.none') : t('score.named', { stars: starsText(score) }))
+
+/** A score as a menu row: "4.5 stars", "1 star". */
+export const starsLabel = (score: number) => t('score.stars', { n: score / 2, stars: starsText(score) })
