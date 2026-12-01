@@ -187,13 +187,19 @@ fn settle(
 impl Setup {
     /// One sync with these answers after the empty status feed; returns the requests after it.
     fn sync(&self, cards: Vec<Card>, answers: Vec<String>) -> Vec<String> {
+        self.sync_shown(cards, answers).0
+    }
+
+    /// `sync`, and whether it said the Journal tab changed.
+    fn sync_shown(&self, cards: Vec<Card>, answers: Vec<String>) -> (Vec<String>, bool) {
         let mut all = vec![statuses()];
         all.extend(answers);
         let (_, server) = serve_on(self.port, all);
-        tauri::async_runtime::block_on(self.session.sync(cards, Arc::new(|_, _| true)));
+        let (_, shown) =
+            tauri::async_runtime::block_on(self.session.sync(cards, Arc::new(|_, _| true)));
         let mut requests = server.join().unwrap();
         requests.remove(0);
-        requests
+        (requests, shown)
     }
 
     fn conn(&self) -> Connection {
@@ -1132,4 +1138,30 @@ fn a_conflict_appearing_refuses_an_edit_opened_before_it() {
         w(NOW + 9),
     );
     assert_eq!(Msg::from(refused.unwrap_err()).code, "editedMeanwhile");
+}
+
+#[test]
+fn only_a_pass_that_changed_writing_tells_the_journal_tab() {
+    let t = setup();
+    let cards = || vec![card(&["steam-1"])];
+    let mut answers = full("entries", json!([]));
+    answers.extend(full("reviews", json!([])));
+    assert!(!t.sync_shown(cards(), answers).1);
+    let (_, shown) = t.sync_shown(
+        cards(),
+        vec![
+            journal(json!([entry(ID, 1, "from the web", &["steam-1"])]), "c2"),
+            reviews(json!([]), "r2"),
+        ],
+    );
+    assert!(shown);
+    // The same record again changes nothing shown.
+    let (_, shown) = t.sync_shown(
+        cards(),
+        vec![
+            journal(json!([entry(ID, 1, "from the web", &["steam-1"])]), "c3"),
+            reviews(json!([]), "r3"),
+        ],
+    );
+    assert!(!shown);
 }

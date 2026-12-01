@@ -152,6 +152,8 @@ export async function pickExe(folder: string): Promise<string | null> {
 }
 /** The tray menu's Downloads item. Resolves to the unlisten function. */
 export const onOpenDownloads = (f: () => void) => listen('open-downloads', f)
+/** A Game Journal sync changed journal entries or reviews. Resolves to the unlisten function. */
+export const onJournalSynced = (f: () => void) => listen('journal-synced', f)
 
 /**
  * Adds a game (`key` null) or saves the one with `key`; `cover` null keeps its cover. Resolves to the game's key.

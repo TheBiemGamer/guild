@@ -230,17 +230,27 @@
     }
   })
 
+  /** Reads the Journal tab again; its open editors keep their text and the version they started from. */
+  function rereadJournal() {
+    const key = gameKey
+    commands.journal(key).then(
+      (j) => key === gameKey && (journal = j),
+      (e) => key === gameKey && (journalFailed = api.message(e)),
+    )
+  }
+
   let settingsWasOpen = false
   $effect(() => {
     const open = settingsOpen
-    if (settingsWasOpen && !open) {
-      const key = untrack(() => gameKey)
-      commands.journal(key).then(
-        (j) => key === gameKey && (journal = j),
-        (e) => key === gameKey && (journalFailed = api.message(e)),
-      )
-    }
+    if (settingsWasOpen && !open) untrack(rereadJournal)
     settingsWasOpen = open
+  })
+
+  onMount(() => {
+    const unlisten = api.onJournalSynced(rereadJournal)
+    return () => {
+      unlisten.then((f) => f())
+    }
   })
 
   // After the reset above, so a conflict that opened this page survives it.

@@ -624,35 +624,41 @@ impl<S: CredentialStore> Session<S> {
     /// One sync while logged in: play statuses, then journal entries, then reviews (`writing`). Statuses go first, so a
     /// card's game and its copy keys are grouped on Game Journal before writing is created on it. `still` says whether
     /// a card (its key and copy keys) is still in the library as it was. Quiet: a failure is logged and ends the run,
-    /// and a 401 logs out. Returns how many cards' local status changed.
-    pub async fn sync(self: &Arc<Self>, cards: Vec<Card>, still: Still) -> usize {
+    /// and a 401 logs out. Returns how many cards' local status changed, and whether a journal entry or review the
+    /// Journal tab shows changed.
+    pub async fn sync(self: &Arc<Self>, cards: Vec<Card>, still: Still) -> (usize, bool) {
         self.sync_feeds(cards, still, true).await
     }
 
     /// Play statuses only.
     #[cfg(test)]
     pub async fn sync_statuses(self: &Arc<Self>, cards: Vec<Card>, still: Still) -> usize {
-        self.sync_feeds(cards, still, false).await
+        self.sync_feeds(cards, still, false).await.0
     }
 
-    async fn sync_feeds(self: &Arc<Self>, cards: Vec<Card>, still: Still, writing: bool) -> usize {
+    async fn sync_feeds(
+        self: &Arc<Self>,
+        cards: Vec<Card>,
+        still: Still,
+        writing: bool,
+    ) -> (usize, bool) {
         let (generation, credential) = self.run(Self::snapshot).await;
         let credential = match credential {
             Ok(Some(c)) => c,
             Ok(None) => {
                 self.statuses.absent.store(generation + 1, Ordering::SeqCst);
-                return 0;
+                return (0, false);
             }
             Err(e) => {
                 tracing::warn!("reading the Game Journal log-in: {e}");
-                return 0;
+                return (0, false);
             }
         };
         let scope = {
             let c = credential.clone();
             // No profile for this log-in yet: `refresh` wakes the sync once it has one.
             let Some(scope) = self.run(move |s| s.scope(&c)).await else {
-                return 0;
+                return (0, false);
             };
             scope
         };
@@ -660,7 +666,7 @@ impl<S: CredentialStore> Session<S> {
             Ok(client) => client,
             Err(e) => {
                 tracing::warn!("Game Journal client: {e}");
-                return 0;
+                return (0, false);
             }
         };
         let cards = cards
@@ -676,7 +682,7 @@ impl<S: CredentialStore> Session<S> {
             cards,
         });
         let mut pushed = Pushed::default();
-        let mut left = 0;
+        let mut tally = writing::Tally::default();
         let result = async {
             self.pull(&pass, &client).await?;
             let p = Arc::clone(&pass);
@@ -686,7 +692,7 @@ impl<S: CredentialStore> Session<S> {
             self.push(&pass, &client, &still, &mut pushed).await?;
             if writing {
                 for kind in [writing::Kind::Journal, writing::Kind::Review] {
-                    self.sync_writing(kind, &pass, &client, &still, &mut left)
+                    self.sync_writing(kind, &pass, &client, &still, &mut tally)
                         .await?;
                 }
             }
@@ -700,7 +706,7 @@ impl<S: CredentialStore> Session<S> {
             );
         }
         match result {
-            Ok(()) if pushed.left == 0 && pushed.refused == 0 && left == 0 => {
+            Ok(()) if pushed.left == 0 && pushed.refused == 0 && tally.left == 0 => {
                 let now = crate::library::unix_now();
                 let p = Arc::clone(&pass);
                 // Complete only when nothing waits: no card or writing held back, and no edit made while the answers came.
@@ -741,7 +747,7 @@ impl<S: CredentialStore> Session<S> {
             Ok(()) => {}
             Err(stop) => self.stopped_sync(generation, stop).await,
         }
-        pushed.changed
+        (pushed.changed, tally.shown)
     }
 
     pub(super) async fn stopped_sync(self: &Arc<Self>, generation: u64, stop: Stop) {

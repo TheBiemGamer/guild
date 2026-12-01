@@ -3,11 +3,11 @@
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 use super::{AppState, Res, allow, blocking};
 use crate::gamejournal::SignInCode;
@@ -207,10 +207,14 @@ pub async fn game_journal_dismiss(app: AppHandle) {
 const SYNC_AFTER_START: Duration = Duration::from_secs(10);
 /// Changes this close together go up in one sync.
 const SYNC_SETTLE: Duration = Duration::from_secs(3);
-const SYNC_EVERY: Duration = Duration::from_secs(15 * 60);
+const SYNC_EVERY: Duration = Duration::from_secs(5 * 60);
+/// The window coming back wakes a sync at most this often.
+const SYNC_ON_FOCUS: Duration = Duration::from_secs(30);
+/// The UI reads the Journal tab again on this event: a sync changed journal entries or reviews.
+const JOURNAL_SYNCED: &str = "journal-synced";
 
-/// Syncs play statuses, journal entries and reviews with Game Journal while logged in: after start, after a change here
-/// and every 15 minutes, one sync at a time. Never during the scroll benchmark.
+/// Syncs play statuses, journal entries and reviews with Game Journal while logged in: after start, after a change here,
+/// when the window gets focus again and every 5 minutes, one sync at a time. Never during the scroll benchmark.
 pub(super) fn start_sync(app: &AppHandle) {
     static STARTED: AtomicBool = AtomicBool::new(false);
     if super::library::bench_speed().is_some() || STARTED.swap(true, Ordering::SeqCst) {
@@ -228,6 +232,24 @@ pub(super) fn start_sync(app: &AppHandle) {
                     while tokio::time::timeout(SYNC_SETTLE, session.woken()).await.is_ok() {}
                 }
             }
+        }
+    });
+}
+
+/// The main window got focus: a sync soon, when logged in and none was woken this way in the last 30 s.
+pub fn sync_on_focus(app: &AppHandle) {
+    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|at| at.elapsed() < SYNC_ON_FOCUS) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    let session = app.state::<AppState>().game_journal.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if !session.known_logged_out() {
+            session.wake_sync();
         }
     });
 }
@@ -270,7 +292,11 @@ async fn sync(app: &AppHandle) {
             })
         })
     };
-    if publish(app, session.sync(cards, still)).await > 0 {
+    let (statuses, writing) = publish(app, session.sync(cards, still)).await;
+    if writing && let Err(e) = app.emit_to("main", JOURNAL_SYNCED, ()) {
+        tracing::warn!("telling the Journal tab: {e}");
+    }
+    if statuses > 0 {
         let app = app.clone();
         let reread = blocking(move || super::lists::reread(&app.state::<AppState>())).await;
         if let Err(e) = reread {

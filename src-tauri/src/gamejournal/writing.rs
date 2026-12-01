@@ -133,6 +133,7 @@ struct Local {
     edited_at: i64,
     written_at: i64,
     content: Value,
+    version: i64,
 }
 
 impl Local {
@@ -189,18 +190,28 @@ fn local(conn: &Connection, kind: Kind, id: &str) -> Result<Option<Local>, Error
         bool,
         Option<String>,
         Option<String>,
+        i64,
     );
     let sync: Option<Sync> = conn
         .query_row(
             &format!(
-                "SELECT scope, revision, dirty, sent, conflict FROM {} WHERE id = ?1",
+                "SELECT scope, revision, dirty, sent, conflict, version FROM {} WHERE id = ?1",
                 kind.table()
             ),
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((scope, revision, dirty, sent, conflict)) = sync else {
+    let Some((scope, revision, dirty, sent, conflict, version)) = sync else {
         return Ok(None);
     };
     let (key, deleted, edited_at, written_at, content) = match kind {
@@ -230,6 +241,7 @@ fn local(conn: &Connection, kind: Kind, id: &str) -> Result<Option<Local>, Error
         edited_at,
         written_at,
         content,
+        version,
     }))
 }
 
@@ -264,7 +276,7 @@ fn key_for(keep: Option<&str>, keys: &[String], targets: &HashSet<&str>) -> Opti
 
 /// Takes one pulled record, unless the row has something left to send or belongs to another account. A conflict's
 /// Game Journal side follows the newest record. During a full pull (`full`) a lower revision is taken too: the server
-/// may have been restored from a backup.
+/// may have been restored from a backup. True when a row the Journal tab reads changed.
 fn take(
     conn: &Connection,
     kind: Kind,
@@ -272,13 +284,14 @@ fn take(
     targets: &HashSet<&str>,
     r: &Record,
     full: bool,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let l = local(conn, kind, &r.id)?;
     match l {
         None if r.deleted_at.is_some() => {}
         None => {
             if let Some(key) = key_for(None, &r.copy_keys, targets) {
                 store(conn, kind, r, &key, Some(scope))?;
+                return Ok(true);
             }
         }
         Some(l) if l.scope.as_deref().is_some_and(|s| s != scope) => {}
@@ -294,17 +307,23 @@ fn take(
                     ),
                     params![r.id, json_of(&Some(r))],
                 )?;
+                return Ok(true);
             }
         }
         Some(l) if l.waiting() => {}
         Some(l) if !full && l.revision.is_some_and(|v| r.revision < v) => {}
-        Some(_) if r.deleted_at.is_some() => remove(conn, kind, &r.id)?,
+        Some(_) if r.deleted_at.is_some() => {
+            remove(conn, kind, &r.id)?;
+            return Ok(true);
+        }
         Some(l) => {
-            let key = key_for(Some(&l.key), &r.copy_keys, targets).unwrap_or(l.key);
+            let key = key_for(Some(&l.key), &r.copy_keys, targets).unwrap_or_else(|| l.key.clone());
             store(conn, kind, r, &key, Some(scope))?;
+            let now = local(conn, kind, &r.id)?;
+            return Ok(key != l.key || now.is_none_or(|now| now.version != l.version));
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn json_of(theirs: &Option<&Record>) -> String {
@@ -323,15 +342,16 @@ fn synced_ids(conn: &Connection, kind: Kind, scope: &str) -> Result<BTreeSet<Str
     Ok(ids)
 }
 
-/// Stores a feed page and its cursor in one transaction; true once the feed (and a full pull's catch-up and sweep) is
-/// done.
+/// Stores a feed page and its cursor in one transaction. Answers whether the feed (and a full pull's catch-up and
+/// sweep) is done, and whether a row the Journal tab reads changed.
 fn store_page(
     tx: &Transaction,
     kind: Kind,
     scope: &str,
     targets: &HashSet<&str>,
     page: super::client::RecordPage,
-) -> Result<bool, Error> {
+) -> Result<(bool, bool), Error> {
+    let mut changed = false;
     let mut f = feed(tx, kind, scope)?;
     if f.cursor.is_none() {
         f.sweep = Some(Sweep {
@@ -340,7 +360,7 @@ fn store_page(
         });
     }
     for r in &page.records {
-        take(tx, kind, scope, targets, r, f.sweep.is_some())?;
+        changed |= take(tx, kind, scope, targets, r, f.sweep.is_some())?;
         if let Some(sweep) = &mut f.sweep {
             sweep.seen.insert(r.id.clone());
         }
@@ -355,7 +375,7 @@ fn store_page(
         (Some(sweep), false) => {
             // Gone from Game Journal: purged there, or kept only on games Guild has no key for.
             for id in sweep.baseline.difference(&sweep.seen) {
-                tx.execute(
+                changed |= 0 < tx.execute(
                     &format!(
                         "DELETE FROM {} WHERE id = ?1 AND scope = ?2 AND dirty = 0 AND sent IS NULL
                             AND conflict IS NULL",
@@ -370,7 +390,7 @@ fn store_page(
         (None, false) => true,
     };
     save_feed(tx, kind, &f)?;
-    Ok(done)
+    Ok((done, changed))
 }
 
 /// Rows this account has to send, edits before creates, so a review's create meets the card's synced review first.
@@ -505,31 +525,41 @@ enum Next {
     Later,
 }
 
+/// What a sync's journal and review passes left: rows for later, and whether a row the Journal tab reads changed.
+#[derive(Default)]
+pub struct Tally {
+    pub left: usize,
+    pub shown: bool,
+}
+
 /// What answering one write left.
 enum Step {
     /// Acknowledged, and the row changed since: send again.
     Again,
     Done,
     Later,
+    /// Left for the owner: a conflict now shows on the row.
+    Conflict,
 }
 
 impl<S: CredentialStore> Session<S> {
-    /// Pulls one feed, then sends this account's rows of it. `left` counts rows left for later.
+    /// Pulls one feed, then sends this account's rows of it.
     pub(super) async fn sync_writing(
         self: &Arc<Self>,
         kind: Kind,
         pass: &Arc<Pass>,
         client: &Client,
         still: &Still,
-        left: &mut usize,
+        tally: &mut Tally,
     ) -> Result<(), Stop> {
-        self.pull_writing(kind, pass, client).await?;
+        self.pull_writing(kind, pass, client, &mut tally.shown)
+            .await?;
         for id in {
             let p = Arc::clone(pass);
             self.run(move |s| Ok::<_, Msg>(candidates(&s.conn()?, kind, &p.scope)?))
                 .await?
         } {
-            self.push_one(kind, pass, client, still, &id, left).await?;
+            self.push_one(kind, pass, client, still, &id, tally).await?;
         }
         Ok(())
     }
@@ -539,6 +569,7 @@ impl<S: CredentialStore> Session<S> {
         kind: Kind,
         pass: &Arc<Pass>,
         client: &Client,
+        shown: &mut bool,
     ) -> Result<(), Stop> {
         let mut since = {
             let scope = pass.scope.clone();
@@ -553,7 +584,7 @@ impl<S: CredentialStore> Session<S> {
                 Ok(page) => {
                     let cursor = page.cursor.clone();
                     let p = Arc::clone(pass);
-                    let done = self
+                    let (done, changed) = self
                         .run(move |s| {
                             s.apply(p.generation, |tx| {
                                 let targets: HashSet<&str> =
@@ -562,6 +593,7 @@ impl<S: CredentialStore> Session<S> {
                             })
                         })
                         .await?;
+                    *shown |= changed;
                     if done {
                         return Ok(());
                     }
@@ -604,7 +636,7 @@ impl<S: CredentialStore> Session<S> {
         client: &Client,
         still: &Still,
         id: &str,
-        left: &mut usize,
+        tally: &mut Tally,
     ) -> Result<(), Stop> {
         let mut rounds = 0;
         loop {
@@ -622,7 +654,7 @@ impl<S: CredentialStore> Session<S> {
                 Next::Send(sent) => sent,
                 Next::Skip => return Ok(()),
                 Next::Later => {
-                    *left += 1;
+                    tally.left += 1;
                     return Ok(());
                 }
             };
@@ -660,8 +692,13 @@ impl<S: CredentialStore> Session<S> {
             match step {
                 Step::Again if rounds + 1 < ROUNDS => rounds += 1,
                 Step::Done => return Ok(()),
+                Step::Conflict => {
+                    tally.left += 1;
+                    tally.shown = true;
+                    return Ok(());
+                }
                 Step::Again | Step::Later => {
-                    *left += 1;
+                    tally.left += 1;
                     return Ok(());
                 }
             }
@@ -808,14 +845,14 @@ impl<S: CredentialStore> Session<S> {
                     ),
                     params![id, current.id, key, json_of(&Some(&*current)), pass.scope, current.game_id],
                 )?;
-                Ok(Step::Later)
+                Ok(Step::Conflict)
             }
             Err(Refusal::Conflict(Some(current))) => {
                 tx.execute(
                     &format!("UPDATE {table} SET conflict = ?2, sent = NULL, version = version + 1 WHERE id = ?1"),
                     params![id, json_of(&Some(&*current))],
                 )?;
-                Ok(Step::Later)
+                Ok(Step::Conflict)
             }
             Err(Refusal::Api(ApiError::NotFound)) if sent.delete => {
                 remove(tx, kind, id)?;
@@ -829,7 +866,7 @@ impl<S: CredentialStore> Session<S> {
                     ),
                     [id],
                 )?;
-                Ok(Step::Later)
+                Ok(Step::Conflict)
             }
             Err(Refusal::NewGames(wait)) => {
                 let until = Instant::now() + Duration::from_secs(wait.unwrap_or(BUSY_WAIT));
