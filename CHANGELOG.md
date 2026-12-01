@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.3.0, 2026-12-01
+
+### New
+
+- A sidebar holds your library: Library, Favorites, play statuses, collections (each with its three last-played covers), Hidden, Downloads while something downloads, and Settings. In a narrow window it becomes a row of icons.
+- Play status: mark a game Playing, Backlog, Beaten or Dropped from its menu, and find each group in the sidebar. Starting a Backlog game moves it to Playing.
+- A Journal tab on each game page: write entries about your sessions and one review per game. They stay on your PC and work without an account.
+- Log in to Game Journal in Settings → Accounts to keep play statuses, journal entries and reviews in sync with your Game Journal account. When a journal entry or review changed on both sides, the Journal tab shows both versions and you pick which to keep.
+- Guild runs as a Flatpak on Linux, and Start on login works there too.
+- On Linux, the first Play of a Windows game installs umu-launcher and GE-Proton when they're missing, and shows "Setting up…" with the progress meanwhile.
+- On Linux, Gamescope, MangoHud and GameMode can be turned on for all games in Settings → Wine, or per game in its Launch options.
+- On Linux, Epic, GOG and Amazon games that need a known fix get it on Play, from Heroic's list of known fixes.
+- The PC doesn't go to sleep while a game runs.
+- Settings → Wine is redesigned: one menu for the Proton version, readable build names with their size, and each game's prefix with its actions behind a ⋯ menu. A game's Installation tab shows its prefix once it has run.
+- Settings sections are tabs, Services moved into Accounts as Game data, and About shows the logo, the version and links to the source code and credits.
+
+### Changed
+
+- Cards show only the cover and small store logos until you point at them or reach them with the keyboard.
+- Play, Favorite and the Settings switches answer at once. Play shows "Launching…" until the game starts, so a second click starts nothing.
+- Store libraries refresh at the same time, and changes on your PC no longer wait for a slow store.
+- Installed Epic games show when an update is available.
+
+### Fixed
+
+- A second Play no longer ends the watch on a game that is already running, and quitting Guild while a game runs keeps that play session.
+- An Epic, GOG or Amazon game that was merged with its Steam copy no longer splits into two cards once a month, and GOG and Amazon covers no longer disappear then.
+- A download that resumes after a restart and then fails now shows its error.
+- A game Guild started shows Play again as soon as it exits, and a failed start is written to the log.
+- A choice in a card's right-click menu no longer gets lost.
+
 ## 0.2.0, 2026-11-09
 
 ### New
