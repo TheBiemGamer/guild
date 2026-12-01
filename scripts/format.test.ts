@@ -2,7 +2,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  dayLabel,
+  dayValue,
+  entryMeta,
+  fromDayValue,
   groupLabel,
+  localDay,
   lastPlayedLabel,
   nameFromExe,
   playtimeLabel,
@@ -139,4 +144,22 @@ test('protonName reads Proton folder names', () => {
   assert.equal(protonName('GE-Proton11-12-x86_64'), 'GE-Proton11-12')
   assert.equal(protonName('GE-Proton11-12'), 'GE-Proton11-12')
   assert.equal(protonName('Proton - Experimental'), 'Proton - Experimental')
+})
+
+test('a journal day is a UTC midnight, shown and edited as that calendar day', () => {
+  const day = Date.UTC(2026, 10, 28) / 1000
+  assert.equal(dayLabel(day), '28 Nov 2026')
+  assert.equal(dayValue(day), '2026-11-28')
+  assert.equal(fromDayValue('2026-11-28'), day)
+  assert.equal(fromDayValue(''), null)
+  assert.equal(fromDayValue('2026-13-40'), null)
+  // Late on 28 Nov local time is still 28 Nov, whatever UTC says.
+  assert.equal(localDay(new Date(2026, 10, 28, 23, 30).getTime()), day)
+})
+
+test('an entry meta line leaves out what is unknown', () => {
+  const day = Date.UTC(2026, 10, 28) / 1000
+  assert.equal(entryMeta({ playedAt: day, writtenAt: 0, durationMinutes: 130, mood: 'tired' }), '28 Nov 2026 · 2 h 10 min · tired')
+  assert.equal(entryMeta({ playedAt: day, writtenAt: 0, durationMinutes: null, mood: null }), '28 Nov 2026')
+  assert.equal(entryMeta({ playedAt: null, writtenAt: new Date(2026, 10, 19, 12).getTime(), durationMinutes: 45, mood: null }), '19 Nov 2026 · 45 min')
 })

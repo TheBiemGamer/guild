@@ -50,6 +50,7 @@
     type Conflict,
     type Detail,
     type Dlc,
+    type JournalView,
     type GameInfo,
     type GameTools,
     type GamePrefix,
@@ -62,6 +63,7 @@
   } from './bindings'
   import PlayButton from './PlayButton.svelte'
   import InstallPanel from './InstallPanel.svelte'
+  import Journal from './Journal.svelte'
   import GameMenu from './GameMenu.svelte'
   import LinkIcon, { linkNames } from './LinkIcon.svelte'
   import ChoiceMenu from './ChoiceMenu.svelte'
@@ -120,6 +122,9 @@
   /** Local screenshot URLs; undefined while downloading, when their slots stay reserved. */
   let shots = $state<string[] | undefined>(undefined)
   let ttb = $state<TimeToBeat | null | undefined>(undefined)
+  /** The Journal tab; undefined while it loads. */
+  let journal = $state<JournalView | undefined>(undefined)
+  let journalFailed = $state<string | null>(null)
   let steamDlc = $state<{ id: string; title: string }[]>([])
   /** The Epic or GOG DLC whose uninstall is being confirmed, as `copy|id`. */
   let confirmingDlc = $state<string | null>(null)
@@ -134,7 +139,7 @@
   let backButton = $state<HTMLButtonElement>()
   let confirmCancel = $state<HTMLButtonElement>()
   let actionsEl = $state<HTMLDivElement>()
-  type Tab = 'overview' | 'dlc' | 'saves' | 'launch' | 'installation'
+  type Tab = 'overview' | 'journal' | 'dlc' | 'saves' | 'launch' | 'installation'
   let tab = $state<Tab>('overview')
   /** The chosen copy's Saves tab; null without cloud saves. */
   let saves = $state<SavesView | null>(null)
@@ -179,6 +184,8 @@
     info = undefined
     shots = undefined
     ttb = undefined
+    journal = undefined
+    journalFailed = null
     steamDlc = []
     confirmingDlc = null
     asking = null
@@ -206,6 +213,10 @@
           )
       },
       () => alive && (info = null),
+    )
+    commands.journal(key).then(
+      (j) => alive && (journal = j),
+      (e) => alive && (journalFailed = api.message(e)),
     )
     api.timeToBeat(key).then(
       (t) => alive && (ttb = t),
@@ -517,13 +528,15 @@
 
   // A tab with nothing for this game is hidden.
   const tabs = $derived.by(() => {
-    const ids: Tab[] = ['overview']
+    // Journal always shows, even empty: it is where writing starts.
+    const ids: Tab[] = ['overview', 'journal']
     if (dlcs.length) ids.push('dlc')
     if (copy?.cloudSaves) ids.push('saves')
     // An added game's only launch options are its Proton build and game tools, so only on Linux.
     if (copy?.installed && (!custom || protons.length || tools)) ids.push('launch')
     if (copy?.installed || copy?.installDir) ids.push('installation')
-    return ids.map((id) => ({ id, label: t(`detail.tab.${id}`), count: id === 'dlc' ? dlcs.length : undefined }))
+    const counts: Partial<Record<Tab, number>> = { dlc: dlcs.length, journal: journal?.entries.length }
+    return ids.map((id) => ({ id, label: t(`detail.tab.${id}`), count: counts[id] }))
   })
   // A tab that went away (the DLC list emptied, the copy was uninstalled) falls back to Overview.
   const current = $derived(tabs.some((t) => t.id === tab) ? tab : 'overview')
@@ -721,7 +734,9 @@
         </Tabs.List>
 
         <Tabs.Content value={current} tabindex={-1}>
-          {#if current === 'dlc'}
+          {#if current === 'journal'}
+            <Journal gameKey={game.key} view={journal} failed={journalFailed} onview={(v) => (journal = v)} />
+          {:else if current === 'dlc'}
             <section class="panel" aria-label={t('detail.tab.dlc')}>
               <ul class="dlc">
                 {#each dlcs as d (`${d.copy}|${d.id}`)}
