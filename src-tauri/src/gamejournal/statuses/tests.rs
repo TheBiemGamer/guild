@@ -8,17 +8,17 @@ use crate::gamejournal::testing::{Answer, after, closed_port, reply, serve_on};
 use crate::gamejournal::tests::{Test, logged_in, session, unauthorized};
 
 /// 2025-11-24T16:00:00Z.
-const T: i64 = 1_764_000_000;
+pub(super) const T: i64 = 1_764_000_000;
 const COVER: &str = "https://cdn1.epicgames.com/offer/x/box-tall.jpg";
 
 /// A session logged in as user `u1` of a server on a fixed port, so every sync of a test talks to one origin.
-struct Setup {
+pub(super) struct Setup {
     _dir: tempfile::TempDir,
-    session: Test,
-    port: u16,
+    pub(super) session: Test,
+    pub(super) port: u16,
 }
 
-fn setup() -> Setup {
+pub(super) fn setup() -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let session = session(&dir);
     let port = closed_port();
@@ -40,17 +40,17 @@ fn setup() -> Setup {
 
 impl Setup {
     /// One sync against these answers; returns how many cards changed locally, and the requests.
-    fn sync(&self, cards: Vec<Card>, answers: Vec<String>) -> (usize, Vec<String>) {
+    pub(super) fn sync(&self, cards: Vec<Card>, answers: Vec<String>) -> (usize, Vec<String>) {
         self.sync_with(cards, answers.into_iter().map(Answer::from).collect())
     }
 
-    fn sync_with(&self, cards: Vec<Card>, answers: Vec<Answer>) -> (usize, Vec<String>) {
+    pub(super) fn sync_with(&self, cards: Vec<Card>, answers: Vec<Answer>) -> (usize, Vec<String>) {
         let (_, server) = serve_on(self.port, answers);
         let changed = tauri::async_runtime::block_on(self.session.sync_statuses(cards, always()));
         (changed, server.join().unwrap())
     }
 
-    fn conn(&self) -> Connection {
+    pub(super) fn conn(&self) -> Connection {
         db::open(&self.session.db).unwrap()
     }
 
@@ -66,24 +66,24 @@ impl Setup {
         row_of(&self.conn(), &self.scope(), card).unwrap()
     }
 
-    fn scope(&self) -> String {
+    pub(super) fn scope(&self) -> String {
         format!("_test|http://127.0.0.1:{} u1", self.port)
     }
 
-    fn synced(&self) -> Option<i64> {
+    pub(super) fn synced(&self) -> Option<i64> {
         self.session.synced_lately()
     }
 }
 
-fn always() -> Still {
+pub(super) fn always() -> Still {
     Arc::new(|_, _| true)
 }
 
-fn strings(keys: &[&str]) -> Vec<String> {
+pub(super) fn strings(keys: &[&str]) -> Vec<String> {
     keys.iter().map(|k| k.to_string()).collect()
 }
 
-fn card(keys: &[&str]) -> Card {
+pub(super) fn card(keys: &[&str]) -> Card {
     Card {
         key: keys[0].into(),
         keys: strings(keys),
@@ -94,7 +94,7 @@ fn card(keys: &[&str]) -> Card {
     }
 }
 
-fn page(statuses: Value, cursor: &str, more: bool) -> String {
+pub(super) fn page(statuses: Value, cursor: &str, more: bool) -> String {
     reply(
         "200 OK",
         "",
@@ -102,7 +102,7 @@ fn page(statuses: Value, cursor: &str, more: bool) -> String {
     )
 }
 
-fn empty_page() -> String {
+pub(super) fn empty_page() -> String {
     page(json!([]), "c1", false)
 }
 
@@ -115,11 +115,11 @@ fn ack(game: &str, status: &str, at: &str, keys: &[&str]) -> Value {
     json!({ "gameId": game, "status": status, "at": at, "stored": true, "copyKeys": keys })
 }
 
-fn results(items: Vec<Value>) -> String {
+pub(super) fn results(items: Vec<Value>) -> String {
     reply("200 OK", "", &json!({ "results": items }).to_string())
 }
 
-fn items(request: &str) -> Vec<Value> {
+pub(super) fn items(request: &str) -> Vec<Value> {
     assert!(request.starts_with("POST /api/v1/statuses "), "{request}");
     let body: Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
     body["items"].as_array().unwrap().clone()
@@ -129,7 +129,7 @@ fn sent(keys: &[&str], status: &str, at: i64) -> Value {
     json!({ "copyKeys": keys, "status": status, "at": iso(at) })
 }
 
-fn s(at: i64) -> String {
+pub(super) fn s(at: i64) -> String {
     iso(at)
 }
 
@@ -179,7 +179,7 @@ fn newest_wins_both_ways_and_a_tie_goes_to_game_journal() {
     // Agreed: the next sync only reads the feed, from its cursor.
     let (_, requests) = t.sync(cards(), vec![empty_page()]);
     assert_eq!(requests.len(), 1);
-    assert!(requests[0].starts_with("GET /api/v1/statuses?since=c1 "));
+    assert!(requests[0].starts_with("GET /api/v1/statuses?include=rating&since=c1 "));
     assert!(t.synced().is_some());
 }
 
@@ -383,9 +383,9 @@ fn an_expired_cursor_reads_the_whole_feed_again_once() {
         ],
     );
     assert_eq!(changed, 1);
-    assert!(requests[0].starts_with("GET /api/v1/statuses?since=old "));
-    assert!(requests[1].starts_with("GET /api/v1/statuses "));
-    assert!(requests[2].starts_with("GET /api/v1/statuses?since=p1 "));
+    assert!(requests[0].starts_with("GET /api/v1/statuses?include=rating&since=old "));
+    assert!(requests[1].starts_with("GET /api/v1/statuses?include=rating "));
+    assert!(requests[2].starts_with("GET /api/v1/statuses?include=rating&since=p1 "));
     let (_, requests) = t.sync(
         vec![card(&["gog-7"])],
         vec![gone(), page(json!([]), "p2", true), gone()],
@@ -393,7 +393,7 @@ fn an_expired_cursor_reads_the_whole_feed_again_once() {
     // A second 410 in one sync ends it.
     assert_eq!(requests.len(), 3);
     let (_, requests) = t.sync(vec![card(&["gog-7"])], vec![empty_page()]);
-    assert!(requests[0].starts_with("GET /api/v1/statuses?since=p2 "));
+    assert!(requests[0].starts_with("GET /api/v1/statuses?include=rating&since=p2 "));
 }
 
 #[test]
@@ -1115,8 +1115,8 @@ fn live_push_pull_and_regroup() {
             .map(|r| {
                 format!(
                     "{}:{}",
-                    r.status.to_ascii_lowercase(),
-                    millis(&r.at).unwrap() / 1000
+                    r.status.unwrap().to_ascii_lowercase(),
+                    millis(&r.at.unwrap()).unwrap() / 1000
                 )
             })
     };

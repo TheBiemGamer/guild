@@ -9,6 +9,8 @@
 //! link: a key it shows on another game is settled there. Statuses written here from one account are never sent to
 //! another (`gj_status_origin`).
 //!
+//! The same pass syncs each card's score (`scores`).
+//!
 //! Everything is kept per account (`scope`: the build, the server and the user id). Whatever applies an answer runs
 //! under the session's `life` lock for the generation that sent the request, so nothing lands after a log-out.
 
@@ -75,12 +77,15 @@ fn feed_key() -> String {
     key("gamejournal_statuses")
 }
 
-/// The feed's position and when a sync last completed, for one account.
+/// The feed's position and when a sync last completed, for one account. `rating`: the cursor is from reads with
+/// scores; one from before skipped games with only a score, so the feed is read in full once.
 #[derive(Serialize, Deserialize, Default)]
 struct Feed {
     scope: String,
     cursor: Option<String>,
     synced: Option<i64>,
+    #[serde(default)]
+    rating: bool,
 }
 
 /// Another account's feed reads as a fresh one.
@@ -687,9 +692,15 @@ impl<S: CredentialStore> Session<S> {
             self.pull(&pass, &client).await?;
             let p = Arc::clone(&pass);
             pushed.changed += self
-                .run(move |s| s.apply(p.generation, |tx| adopt(tx, &p)))
+                .run(move |s| {
+                    s.apply(p.generation, |tx| {
+                        Ok(adopt(tx, &p)? + scores::adopt(tx, &p)?)
+                    })
+                })
                 .await?;
             self.push(&pass, &client, &still, &mut pushed).await?;
+            self.push_scores(&pass, &client, &still, &mut pushed)
+                .await?;
             if writing {
                 for kind in [writing::Kind::Journal, writing::Kind::Review] {
                     self.sync_writing(kind, &pass, &client, &still, &mut tally)
@@ -714,11 +725,17 @@ impl<S: CredentialStore> Session<S> {
                     .run(move |s| {
                         s.apply(p.generation, |tx| {
                             let (due, blocked) = due(&s.statuses, tx, &p)?;
+                            let (scores, held) = scores::due(&s.statuses, tx, &p)?;
                             let (send, settle) = match writing {
                                 true => writing::waiting(tx, &p.scope)?,
                                 false => (false, false),
                             };
-                            if !due.is_empty() || blocked > 0 || send {
+                            if !due.is_empty()
+                                || blocked > 0
+                                || !scores.is_empty()
+                                || held > 0
+                                || send
+                            {
                                 return Ok(Some(false));
                             }
                             // A conflict waits for the owner, not for another pass.
@@ -767,9 +784,10 @@ impl<S: CredentialStore> Session<S> {
     async fn pull(self: &Arc<Self>, pass: &Arc<Pass>, client: &Client) -> Result<(), Stop> {
         let mut since = {
             let scope = pass.scope.clone();
-            self.run(move |s| Ok::<_, Msg>(feed(&s.conn()?, &scope)?))
-                .await?
-                .cursor
+            let f = self
+                .run(move |s| Ok::<_, Msg>(feed(&s.conn()?, &scope)?))
+                .await?;
+            f.cursor.filter(|_| f.rating)
         };
         let mut restarted = false;
         loop {
@@ -920,8 +938,10 @@ impl<S: CredentialStore> Session<S> {
                     continue;
                 }
             };
-            let (Some(status), Some(at_ms)) = (local_status(&taken.status), millis(&taken.at))
-            else {
+            let (Some(status), Some(at_ms)) = (
+                taken.status.as_deref().and_then(local_status),
+                taken.at.as_deref().and_then(millis),
+            ) else {
                 tracing::warn!(card = card.key, "an unreadable Game Journal answer");
                 out.left += 1;
                 continue;
@@ -965,6 +985,7 @@ fn store(tx: &Transaction, scope: &str, fresh: bool, page: StatusPage) -> Result
     if fresh {
         tx.execute("DELETE FROM gj_status_remote WHERE scope = ?1", [scope])?;
         let build = format!("{NS}|");
+        scores::forget(tx, scope, &build)?;
         for table in ["gj_status_remote", "gj_status_sync"] {
             tx.execute(
                 &format!(
@@ -975,7 +996,25 @@ fn store(tx: &Transaction, scope: &str, fresh: bool, page: StatusPage) -> Result
         }
     }
     for row in page.statuses {
-        let (Some(status), Some(at_ms)) = (local_status(&row.status), millis(&row.at)) else {
+        if let Some(rated_at) = &row.rated_at {
+            match millis(rated_at) {
+                Some(at_ms) => {
+                    scores::remember(tx, scope, &row.game_id, row.rating, at_ms, &row.copy_keys)?
+                }
+                None => tracing::warn!(
+                    game = row.game_id,
+                    "skipping an unreadable Game Journal score"
+                ),
+            }
+        }
+        // A game with only a score has no status.
+        if row.status.is_none() && row.at.is_none() {
+            continue;
+        }
+        let (Some(status), Some(at_ms)) = (
+            row.status.as_deref().and_then(local_status),
+            row.at.as_deref().and_then(millis),
+        ) else {
             tracing::warn!(
                 game = row.game_id,
                 "skipping an unreadable Game Journal status"
@@ -986,6 +1025,7 @@ fn store(tx: &Transaction, scope: &str, fresh: bool, page: StatusPage) -> Result
     }
     let mut f = feed(tx, scope)?;
     f.cursor = Some(page.cursor);
+    f.rating = true;
     save_feed(tx, &f)
 }
 
@@ -1044,6 +1084,8 @@ fn adopt(tx: &Transaction, pass: &Pass) -> Result<usize, Error> {
     }
     Ok(adopted)
 }
+
+mod scores;
 
 #[cfg(test)]
 mod tests;

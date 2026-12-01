@@ -25,7 +25,8 @@ expression: library
       "collections": [
         3
       ],
-      "status": "backlog"
+      "status": "backlog",
+      "score": null
     },
     {
       "key": "gog-1425609977",
@@ -44,7 +45,8 @@ expression: library
       "favorite": false,
       "hidden": false,
       "collections": [],
-      "status": "backlog"
+      "status": "backlog",
+      "score": null
     }
   ],
   "groups": [

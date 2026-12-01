@@ -194,14 +194,19 @@ pub struct StatusPage {
     pub has_more: bool,
 }
 
-/// A game's current status on Game Journal, with its copy keys as the owner sees them.
+/// A game's current status and score on Game Journal, with its copy keys as the owner sees them. A game with a score
+/// but no status has no `status` and `at`; `rating` is none when cleared, and `rated_at` none when never scored.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatusRow {
     pub game_id: String,
-    pub status: String,
-    pub at: String,
+    pub status: Option<String>,
+    pub at: Option<String>,
     pub copy_keys: Vec<String>,
+    #[serde(default)]
+    pub rating: Option<f64>,
+    #[serde(default)]
+    pub rated_at: Option<String>,
 }
 
 /// One item's answer from `POST /api/v1/statuses`.
@@ -216,12 +221,18 @@ pub enum ItemResult {
 #[serde(rename_all = "camelCase")]
 pub struct Taken {
     pub game_id: String,
-    /// The game's status on Game Journal after this item: the one sent, or one that won over it.
-    pub status: String,
-    pub at: String,
+    /// The game's status on Game Journal after this item: the one sent, or one that won over it; none after a score
+    /// for a game without a status.
+    pub status: Option<String>,
+    pub at: Option<String>,
     pub copy_keys: Vec<String>,
     #[serde(default)]
     pub separate: Vec<Separate>,
+    /// Only for an item that sent a score: the game's score afterwards (none: cleared), and when it was set.
+    #[serde(default)]
+    pub rating: Option<f64>,
+    #[serde(default)]
+    pub rated_at: Option<String>,
 }
 
 /// A card key left on its own game, which holds the owner's writing.
@@ -431,9 +442,10 @@ impl Client {
         Ok(answer.results)
     }
 
-    /// One page of `GET /api/v1/statuses`, from `since` (a cursor) or from the start.
+    /// One page of `GET /api/v1/statuses` with scores, from `since` (a cursor) or from the start.
     pub async fn statuses(&self, since: Option<&str>) -> Result<StatusPage, ApiError> {
         let mut url = self.url("/api/v1/statuses");
+        url.query_pairs_mut().append_pair("include", "rating");
         if let Some(since) = since {
             url.query_pairs_mut().append_pair("since", since);
         }

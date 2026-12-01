@@ -653,6 +653,7 @@
   "msg.durationOutOfRange": "Played for must be 0 to {max} minutes.",
   "msg.playedOnOutOfRange": "Pick a day up to today.",
   "msg.ratingOutOfRange": "A rating goes from 0 to 10.",
+  "msg.scoreOutOfRange": "A score goes from half a star to 5 stars.",
   "msg.journalEntryGone": "This entry no longer exists.",
   "msg.reviewExists": "This game already has a review.",
   "msg.reviewGone": "This review no longer exists.",

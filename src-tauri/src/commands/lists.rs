@@ -1,4 +1,4 @@
-//! Favorites, hidden games, play status and collections. Stored per copy key, so setting one on a game sets every copy.
+//! Favorites, hidden games, play status, score and collections. Stored per copy key, so setting one on a game sets every copy.
 
 use serde::Serialize;
 use tauri::{AppHandle, Manager};
@@ -77,6 +77,25 @@ pub async fn set_status(app: AppHandle, key: String, status: PlayStatus) -> Res<
         change(&state, |conn| {
             cache::db::set_status(conn, &keys, status, crate::library::unix_now())
                 .map_err(Msg::from)
+        })?;
+        state.game_journal.wake_sync();
+        Ok(())
+    })
+    .await
+}
+
+/// The owner's score in half stars, 1–10 (5 stars); none clears it.
+#[tauri::command]
+#[specta::specta]
+pub async fn set_score(app: AppHandle, key: String, score: Option<u8>) -> Res<()> {
+    if score.is_some_and(|s| !(1..=10).contains(&s)) {
+        return Err(msg!(scoreOutOfRange));
+    }
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let keys = copy_keys(&state, &key)?;
+        change(&state, |conn| {
+            cache::db::set_score(conn, &keys, score, crate::library::unix_now()).map_err(Msg::from)
         })?;
         state.game_journal.wake_sync();
         Ok(())

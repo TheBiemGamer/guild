@@ -136,6 +136,8 @@ export const commands = {
 	setFavorite: (key: string, on: boolean) => __TAURI_INVOKE<null>("set_favorite", { key, on }),
 	setHidden: (key: string, on: boolean) => __TAURI_INVOKE<null>("set_hidden", { key, on }),
 	setStatus: (key: string, status: PlayStatus) => __TAURI_INVOKE<null>("set_status", { key, status }),
+	/**  The owner's score in half stars, 1–10 (5 stars); none clears it. */
+	setScore: (key: string, score: number | null) => __TAURI_INVOKE<null>("set_score", { key, score }),
 	/**  Every collection by name, with how many games are in it. */
 	collections: () => __TAURI_INVOKE<Collection[]>("collections"),
 	/**  Returns the new collection's id. */
@@ -350,6 +352,8 @@ export type Card = {
 	hidden: boolean,
 	collections: number[],
 	status: PlayStatus,
+	/**  The owner's score in half stars, 1–10. */
+	score: number | null,
 };
 
 export type Collection = {
@@ -439,6 +443,8 @@ export type Detail = {
 	hidden: boolean,
 	collections: number[],
 	status: PlayStatus,
+	/**  The owner's score in half stars, 1–10. */
+	score: number | null,
 };
 
 export type DetailArt = {
