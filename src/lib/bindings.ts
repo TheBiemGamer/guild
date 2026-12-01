@@ -303,8 +303,8 @@ export const commands = {
 	/**  Asks GitHub for a newer release and keeps it for `install_update`. */
 	checkUpdate: () => __TAURI_INVOKE<UpdateInfo | null>("check_update"),
 	/**
-	 *  Downloads the update found by `check_update`, stops the download queue and runs the installer, which
-	 *  exits the app and starts the new version.
+	 *  Downloads the update found by `check_update`, stops the download queue and runs the installer. On Windows the
+	 *  installer exits the app and starts the new version; on Linux the replaced AppImage is started by a restart.
 	 */
 	installUpdate: () => __TAURI_INVOKE<null>("install_update"),
 };

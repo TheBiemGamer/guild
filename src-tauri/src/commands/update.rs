@@ -45,8 +45,8 @@ pub async fn check_update(app: AppHandle, state: State<'_, AppState>) -> Res<Opt
     Ok(info)
 }
 
-/// Downloads the update found by `check_update`, stops the download queue and runs the installer, which
-/// exits the app and starts the new version.
+/// Downloads the update found by `check_update`, stops the download queue and runs the installer. On Windows the
+/// installer exits the app and starts the new version; on Linux the replaced AppImage is started by a restart.
 #[tauri::command]
 #[specta::specta]
 pub async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Res<()> {
@@ -86,6 +86,9 @@ pub async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Res<(
         }
         return Err(msg!(cantInstallUpdate));
     }
+    // Elsewhere `install` only replaces the AppImage and returns, so the new version starts here.
+    #[cfg(not(windows))]
+    app.request_restart();
     Ok(())
 }
 
