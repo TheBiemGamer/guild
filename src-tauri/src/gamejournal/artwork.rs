@@ -2,6 +2,7 @@
 //! `info` (cache only) with its ETag, so it applies at start without the network; logging out forgets it.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -81,26 +82,40 @@ fn picks(client: &Client, items: Vec<ArtworkItem>) -> Picks {
     picks
 }
 
-/// The image for `slot` (`cover`, `hero` or `header`) of copy `key`, and the file name it is cached under. A pick is
-/// named by its URL, so a new pick downloads fresh; it also wins over the store's local file.
-pub fn slot(picks: &Picks, key: &str, slot: &str, store: &Image) -> (Image, String) {
+/// The images to try for `slot` (`cover`, `hero` or `header`) of copy `key`, each with the file name it is cached
+/// under: the pick first, named by its URL so a new pick downloads fresh, then the store's own.
+pub fn slot(picks: &Picks, key: &str, slot: &str, store: &Image) -> Vec<(Image, String)> {
     let pick = picks.get(key).and_then(|p| match slot {
         "cover" => p.cover.as_deref(),
         "hero" => p.hero.as_deref(),
         _ => None,
     });
-    match pick {
-        Some(url) => {
-            use sha2::{Digest, Sha256};
-            let hash = crate::tools::hex(&Sha256::digest(url.as_bytes()));
-            let image = Image {
-                path: None,
-                url: Some(url.to_owned()),
-            };
-            (image, format!("gj-{slot}-{}", &hash[..16]))
-        }
-        None => (store.clone(), slot.to_owned()),
+    let mut images = Vec::with_capacity(2);
+    if let Some(url) = pick {
+        use sha2::{Digest, Sha256};
+        let hash = crate::tools::hex(&Sha256::digest(url.as_bytes()));
+        let image = Image {
+            path: None,
+            url: Some(url.to_owned()),
+        };
+        images.push((image, format!("gj-{slot}-{}", &hash[..16])));
     }
+    images.push((store.clone(), slot.to_owned()));
+    images
+}
+
+/// The first of `images` (from `slot`) that resolves to a local file under `dir`.
+pub async fn resolve(
+    images: &[(Image, String)],
+    http: &reqwest::Client,
+    dir: &Path,
+) -> Option<PathBuf> {
+    for (image, file) in images {
+        if let Some(path) = crate::cache::resolve(image, http, dir.join(file)).await {
+            return Some(path);
+        }
+    }
+    None
 }
 
 impl<S: CredentialStore> Session<S> {

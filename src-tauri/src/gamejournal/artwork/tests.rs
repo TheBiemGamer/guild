@@ -72,24 +72,26 @@ fn a_pick_replaces_the_store_art_of_every_copy() {
     assert_eq!(t.session.artwork_version(), version + 1);
     let picks = t.session.artwork();
     for key in ["steam-268050", "epic-abc"] {
-        let (image, file) = slot(&picks, key, "cover", &store());
-        // Wins over the store's local file too.
+        let images = slot(&picks, key, "cover", &store());
+        let (image, file) = &images[0];
+        // Tried before the store's local file, which stays as the fallback.
         assert_eq!(image.path, None);
+        assert_eq!(images[1], (store(), "cover".into()));
         assert_eq!(image.url.as_deref(), Some("https://cdn.example/c1.jpg"));
         assert!(file.starts_with("gj-cover-"), "{file}");
         // No backdrop pick: the store's hero stays.
         assert_eq!(
             slot(&picks, key, "hero", &store()),
-            (store(), "hero".into())
+            [(store(), "hero".into())]
         );
         assert_eq!(
             slot(&picks, key, "header", &store()),
-            (store(), "header".into())
+            [(store(), "header".into())]
         );
     }
     assert_eq!(
         slot(&picks, "gog-1", "cover", &store()),
-        (store(), "cover".into())
+        [(store(), "cover".into())]
     );
 }
 
@@ -111,7 +113,7 @@ fn a_new_url_gets_a_new_file_and_a_removed_pick_falls_back() {
     assert!(t.session.artwork().is_empty());
     assert_eq!(
         slot(&t.session.artwork(), "steam-268050", "cover", &store()),
-        (store(), "cover".into())
+        [(store(), "cover".into())]
     );
 
     let mut picks = Picks::new();
@@ -120,9 +122,9 @@ fn a_new_url_gets_a_new_file_and_a_removed_pick_falls_back() {
         hero: None,
     };
     picks.insert("steam-268050".into(), one("https://cdn.example/c1.jpg"));
-    let first = slot(&picks, "steam-268050", "cover", &store()).1;
+    let first = slot(&picks, "steam-268050", "cover", &store())[0].1.clone();
     picks.insert("steam-268050".into(), one("https://cdn.example/c2.jpg"));
-    let second = slot(&picks, "steam-268050", "cover", &store()).1;
+    let second = slot(&picks, "steam-268050", "cover", &store())[0].1.clone();
     assert_ne!(first, second);
     assert_ne!(first, "cover");
 }
@@ -190,4 +192,28 @@ fn logging_out_forgets_the_picks() {
     let again = crate::gamejournal::tests::session(&t.dir);
     again.load_artwork(&conn);
     assert!(again.artwork().is_empty());
+}
+
+#[test]
+fn a_pick_that_cant_load_falls_back_to_the_store_art_of_its_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("library_600x900.jpg");
+    std::fs::write(&local, b"x").unwrap();
+    let store = Image {
+        path: Some(local.clone()),
+        url: None,
+    };
+    let mut picks = Picks::new();
+    let down = format!("http://127.0.0.1:{}/c.jpg", closed_port());
+    picks.insert(
+        "steam-1".into(),
+        Pick {
+            cover: Some(down),
+            hero: None,
+        },
+    );
+    let images = slot(&picks, "steam-1", "cover", &store);
+    let http = reqwest::Client::new();
+    let found = tauri::async_runtime::block_on(resolve(&images, &http, &dir.path().join("art")));
+    assert_eq!(found, Some(local));
 }

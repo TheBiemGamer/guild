@@ -1204,8 +1204,11 @@ pub async fn cover(app: AppHandle, key: String) -> Option<Cover> {
     let key = game.key();
     let art_dir = state.dirs.art.join(&key);
     let picks = state.game_journal.artwork();
-    for (slot, image) in [("cover", &game.art.cover), ("header", &game.art.header)] {
-        let (image, file) = artwork::slot(&picks, &key, slot, image);
+    let slots = [("cover", &game.art.cover), ("header", &game.art.header)];
+    for (image, file) in slots
+        .into_iter()
+        .flat_map(|(slot, image)| artwork::slot(&picks, &key, slot, image))
+    {
         let Some(src) = cache::resolve(&image, &state.http, art_dir.join(&file)).await else {
             continue;
         };
@@ -1257,14 +1260,11 @@ pub async fn featured(app: AppHandle) -> Option<Featured> {
     let key = game.key();
     let dir = state.dirs.art.join(&key);
     let picks = state.game_journal.artwork();
-    let mut hero = None;
-    for (slot, image) in [("hero", &game.art.hero), ("cover", &game.art.cover)] {
-        let (image, file) = artwork::slot(&picks, &key, slot, image);
-        if let Some(path) = cache::resolve(&image, &state.http, dir.join(file)).await {
-            hero = allow(&app, path);
-            break;
-        }
-    }
+    let mut images = artwork::slot(&picks, &key, "hero", &game.art.hero);
+    images.extend(artwork::slot(&picks, &key, "cover", &game.art.cover));
+    let hero = artwork::resolve(&images, &state.http, &dir)
+        .await
+        .and_then(|path| allow(&app, path));
     Some(Featured {
         key: card.key,
         chosen: card.chosen,
