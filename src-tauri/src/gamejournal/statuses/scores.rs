@@ -51,10 +51,16 @@ impl Remote {
     }
 }
 
-/// Game Journal's scores by game, with each game's copy keys.
-fn games(conn: &Connection, scope: &str) -> Result<HashMap<String, (Remote, Vec<String>)>, Error> {
+/// Game Journal's scores by game, and the games holding each copy key, read once per pass.
+#[derive(Default)]
+struct Games {
+    score: HashMap<String, Remote>,
+    by_key: HashMap<String, Vec<String>>,
+}
+
+fn games(conn: &Connection, scope: &str) -> Result<Games, Error> {
     let mut stmt = conn.prepare(
-        "SELECT game_id, key, rating, rated_at_ms FROM gj_score_remote WHERE scope = ?1 ORDER BY game_id, key",
+        "SELECT game_id, key, rating, rated_at_ms FROM gj_score_remote WHERE scope = ?1",
     )?;
     let rows = stmt.query_map([scope], |r| {
         Ok((
@@ -66,24 +72,24 @@ fn games(conn: &Connection, scope: &str) -> Result<HashMap<String, (Remote, Vec<
             },
         ))
     })?;
-    let mut out: HashMap<String, (Remote, Vec<String>)> = HashMap::new();
+    let mut out = Games::default();
     for row in rows {
         let (game, key, remote) = row?;
-        out.entry(game)
-            .or_insert_with(|| (remote, Vec::new()))
-            .1
-            .push(key);
+        out.by_key.entry(key).or_default().push(game.clone());
+        out.score.insert(game, remote);
     }
     Ok(out)
 }
 
-/// Game Journal's newest score among the games holding the card's copies.
-fn newest(card: &Card, games: &HashMap<String, (Remote, Vec<String>)>) -> Option<Remote> {
-    games
+/// Game Journal's newest score among the games holding the card's copies, a tie going to the smallest game id.
+fn newest(card: &Card, games: &Games) -> Option<Remote> {
+    card.keys
         .iter()
-        .filter(|(_, (_, keys))| keys.iter().any(|k| card.keys.contains(k)))
-        .min_by_key(|(id, (r, _))| (Reverse(r.at_ms), *id))
-        .map(|(_, (r, _))| *r)
+        .filter_map(|k| games.by_key.get(k))
+        .flatten()
+        .map(|id| (id, games.score[id]))
+        .min_by(|a, b| (Reverse(a.1.at_ms), a.0).cmp(&(Reverse(b.1.at_ms), b.0)))
+        .map(|(_, r)| r)
 }
 
 /// Stores a game's score and copy keys, replacing what was known of that game's score.
@@ -168,7 +174,7 @@ fn from_other(
 /// to Game Journal, as on the server). Returns how many cards changed.
 pub(super) fn adopt(tx: &Transaction, pass: &Pass) -> Result<usize, Error> {
     let games = games(tx, &pass.scope)?;
-    if games.is_empty() {
+    if games.score.is_empty() {
         return Ok(0);
     }
     let scores = db::lists(tx)?.score;
@@ -234,7 +240,7 @@ pub(super) fn due(
         };
         let remote = newest(card, &games);
         let newer = match remote {
-            Some(r) => mine.1 * 1000 > r.at_ms,
+            Some(r) => mine.1 * 1000 > r.at_ms && (mine.0 > 0 || r.rating.is_some()),
             None => mine.0 > 0,
         };
         if !newer || from_other(&origins, &pass.scope, card, mine) {

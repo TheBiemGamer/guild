@@ -307,3 +307,38 @@ fn live_scores_round_trip() {
         Some((None, Some(7.3), Some(t + 200)))
     );
 }
+
+#[test]
+fn a_key_on_two_games_takes_the_newer_score() {
+    let t = setup();
+    let (changed, _) = t.sync(
+        vec![card(&["steam-1", "epic-A"])],
+        vec![page(
+            json!([
+                row("g2", None, Some(3.0), T + 5, &["epic-A"]),
+                row("g1", None, Some(8.0), T, &["steam-1"]),
+            ]),
+            "c1",
+            false,
+        )],
+    );
+    assert_eq!(changed, 1);
+    assert_eq!(t.shown("steam-1"), Some(format!("3:{}", T + 5)));
+}
+
+#[test]
+fn a_clear_goes_up_only_over_a_score() {
+    let t = setup();
+    t.score(&["steam-1"], 0, T + 10);
+    // Game Journal has it cleared already, at an older time: nothing to send.
+    let (_, requests) = t.sync(
+        vec![card(&["steam-1"])],
+        vec![page(
+            json!([row("g1", None, None, T, &["steam-1"])]),
+            "c1",
+            false,
+        )],
+    );
+    assert_eq!(requests.len(), 1);
+    assert!(t.synced().is_some());
+}
