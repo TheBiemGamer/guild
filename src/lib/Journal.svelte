@@ -2,10 +2,10 @@
   import { RadioGroup } from 'bits-ui'
   import { tick } from 'svelte'
   import * as api from './api'
-  import { commands, type JournalEntry, type JournalView, type Review, type ReviewStatus, type SpoilerLevel, type Visibility } from './bindings'
+  import { commands, type JournalEntry, type JournalView, type KeepSide, type Review, type ReviewStatus, type SpoilerLevel, type Visibility } from './bindings'
   import ActionMenu from './ActionMenu.svelte'
   import ChoiceMenu from './ChoiceMenu.svelte'
-  import { dayValue, entryMeta, fromDayValue, localDay } from './format'
+  import { dayValue, editedLabel, entryMeta, fromDayValue, localDay } from './format'
   import { oneDecimal, t } from './i18n'
 
   let {
@@ -241,7 +241,57 @@
   }
 
   const visLabel = (v: Visibility) => t(`journal.visibility.${v}`)
+
+  function keepVersion(which: 'entry' | 'review', id: string, keep: KeepSide) {
+    run(
+      which,
+      () => commands.keepVersion(gameKey, id, which === 'review', keep),
+      () => focus(which === 'entry' ? '#journal-new' : 'section[aria-labelledby="review-heading"] .dots, #review-write'),
+    )
+  }
 </script>
+
+<!-- Changed on this PC and on Game Journal: both versions side by side until the owner keeps one. -->
+{#snippet conflict(which: 'entry' | 'review', item: JournalEntry | Review)}
+  {@const c = item.conflict!}
+  {@const mineNewer = c.editedAt !== null && item.editedAt > c.editedAt}
+  {@const theirsNewer = c.editedAt !== null && c.editedAt > item.editedAt}
+  <div class="clash" role="group" aria-labelledby="clash-{item.id}">
+    <p class="clash-line" id="clash-{item.id}">{t('journal.conflict')}</p>
+    <div class="sides">
+      <div class="side">
+        <p class="side-head">
+          <span class="side-name">{t('journal.thisPc')}</span>
+          <span>{t(item.deleted ? 'journal.deletedAt' : 'journal.editedAt', { when: editedLabel(item.editedAt) })}</span>
+          {#if mineNewer}<span class="newer">{t('journal.newer')}</span>{/if}
+        </p>
+        {#if item.deleted}
+          <p class="text gone">{t('journal.deleted')}</p>
+        {:else}
+          {#if item.title}<h3>{item.title}</h3>{/if}
+          <p class="text">{item.body}</p>
+        {/if}
+      </div>
+      <div class="side">
+        <p class="side-head">
+          <span class="side-name">{t('journal.gameJournal')}</span>
+          {#if c.editedAt !== null}<span>{t(c.theirs ? 'journal.editedAt' : 'journal.deletedAt', { when: editedLabel(c.editedAt) })}</span>{/if}
+          {#if theirsNewer}<span class="newer">{t('journal.newer')}</span>{/if}
+        </p>
+        {#if c.theirs}
+          {#if c.theirs.title}<h3>{c.theirs.title}</h3>{/if}
+          <p class="text">{c.theirs.body}</p>
+        {:else}
+          <p class="text gone">{t('journal.deleted')}</p>
+        {/if}
+      </div>
+    </div>
+    <div class="act">
+      <button class="chip" disabled={busy} onclick={() => keepVersion(which, item.id, 'thisPc')}>{t('journal.keepThisPc')}</button>
+      <button class="chip" disabled={busy} onclick={() => keepVersion(which, item.id, 'gameJournal')}>{t('journal.keepGameJournal')}</button>
+    </div>
+  </div>
+{/snippet}
 
 {#snippet more(id: string, label: string, onedit: () => void)}
   <ActionMenu
@@ -325,6 +375,11 @@
         {#each view.entries as e (e.id)}
           {#if entry && entry.id === e.id}
             {@render entryEditor(entry)}
+          {:else if e.conflict}
+            <article class="item" aria-label={e.title ?? entryMeta(e)}>
+              <div class="meta"><span>{entryMeta(e)}</span></div>
+              {@render conflict('entry', e)}
+            </article>
           {:else}
             <article class="item" aria-label={e.title ?? entryMeta(e)}>
               <div class="meta">
@@ -353,12 +408,14 @@
     <section class="panel" aria-labelledby="review-heading" aria-busy={view === undefined}>
       <div class="head">
         <h2 id="review-heading">{t('review.heading')}</h2>
-        {#if view?.review && !review}{@render more(view.review.id, t('review.actions'), () => newReview(view!.review))}{/if}
+        {#if view?.review && !view.review.conflict && !review}{@render more(view.review.id, t('review.actions'), () => newReview(view!.review))}{/if}
       </div>
       {#if view === undefined}
         {#if !failed}<div class="skeleton" aria-hidden="true"><span></span><span></span></div>{/if}
       {:else if review}
         {@render reviewEditor(review)}
+      {:else if view.review?.conflict}
+        {@render conflict('review', view.review)}
       {:else if view.review}
         {@render shownReview(view.review, true)}
         {#if confirming === view.review.id}{@render askRow('review', view.review.id)}{/if}
@@ -369,7 +426,9 @@
       {#if view?.others.length}
         <h3 class="sub">{t('review.others')}</h3>
         {#each view.others as r (r.id)}
-          <div class="item">{@render shownReview(r, false)}</div>
+          <div class="item">
+            {#if r.conflict}{@render conflict('review', r)}{:else}{@render shownReview(r, false)}{/if}
+          </div>
         {/each}
       {/if}
     </section>
@@ -817,6 +876,58 @@
     margin-right: auto;
     font-size: 13px;
     color: var(--text-2);
+  }
+
+  .clash-line {
+    margin: 4px 0 8px;
+    font-size: 13px;
+    color: var(--warn);
+  }
+
+  .sides {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 8px;
+  }
+
+  .side {
+    min-width: 0;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--glass);
+    border: 1px solid var(--glass-line);
+  }
+
+  .side-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+    margin: 0 0 4px;
+    font-size: 12px;
+    color: var(--text-3);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .side-name {
+    font-weight: 600;
+    color: var(--text-2);
+  }
+
+  .newer {
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--glass-on);
+    color: var(--text);
+  }
+
+  .gone {
+    font-style: italic;
+    color: var(--text-3);
+  }
+
+  .clash .act {
+    margin-top: 8px;
   }
 
   .error {

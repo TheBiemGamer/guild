@@ -120,6 +120,13 @@ export function fromDayValue(value: string): number | null {
   return /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(ms) ? ms / 1000 : null
 }
 
+/** When a journal entry or review was edited, in local time: "28 Nov 2026, 14:05". */
+export function editedLabel(ms: number): string {
+  const d = new Date(ms)
+  const time = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  return t('date.dayTime', { day: dayLabel(localDay(ms)), time })
+}
+
 /** A journal entry's meta line: "28 Nov 2026 · 2 h 10 min · tired". The day written stands in for the day played. */
 export function entryMeta(e: Pick<JournalEntry, 'playedAt' | 'writtenAt' | 'durationMinutes' | 'mood'>): string {
   const day = dayLabel(e.playedAt ?? localDay(e.writtenAt))
