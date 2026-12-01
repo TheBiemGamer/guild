@@ -1079,3 +1079,57 @@ fn an_upload_acknowledgement_keeps_the_version_an_editor_opened_with() {
     )
     .unwrap();
 }
+
+#[test]
+fn a_pull_echoing_this_pcs_upload_keeps_the_version() {
+    let t = setup();
+    let id = t.write(&["steam-1"], "first");
+    let mut answers = full("entries", json!([]));
+    answers.push(ok("entry", entry(&id, 1, "first", &["steam-1"])));
+    answers.extend(full("reviews", json!([])));
+    t.sync(vec![card(&["steam-1"])], answers);
+    let shown = seen(&t.conn(), &id);
+    // The next pull brings the same entry back, as uploaded.
+    t.sync(
+        vec![card(&["steam-1"])],
+        vec![
+            journal(json!([entry(&id, 1, "first", &["steam-1"])]), "c2"),
+            reviews(json!([]), "r2"),
+        ],
+    );
+    journal::save_entry(
+        &t.conn(),
+        &strings(&["steam-1"]),
+        Some((&id, shown)),
+        &fields("second"),
+        w(NOW + 9),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_conflict_appearing_refuses_an_edit_opened_before_it() {
+    let t = setup();
+    t.pulled(entry(ID, 1, "old", &["steam-1"]), "steam-1");
+    journal::save_entry(
+        &t.conn(),
+        &strings(&["steam-1"]),
+        Some((ID, seen(&t.conn(), ID))),
+        &fields("mine"),
+        w(NOW),
+    )
+    .unwrap();
+    let shown = seen(&t.conn(), ID);
+    let mut answers = full("entries", json!([]));
+    answers.push(conflict(entry(ID, 2, "theirs", &["steam-1"])));
+    answers.extend(full("reviews", json!([])));
+    t.sync(vec![card(&["steam-1"])], answers);
+    let refused = journal::save_entry(
+        &t.conn(),
+        &strings(&["steam-1"]),
+        Some((ID, shown)),
+        &fields("more"),
+        w(NOW + 9),
+    );
+    assert_eq!(Msg::from(refused.unwrap_err()).code, "editedMeanwhile");
+}

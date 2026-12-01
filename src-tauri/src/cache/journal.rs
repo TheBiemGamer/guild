@@ -467,7 +467,15 @@ pub(crate) fn store_entry(
             spoiler_level = excluded.spoiler_level, visibility = excluded.visibility,
             written_at = excluded.written_at, edited_at = excluded.edited_at, revision = excluded.revision,
             deleted_at = NULL, dirty = 0, scope = excluded.scope, game_id = excluded.game_id, sent = NULL,
-            conflict = NULL, version = journal_entries.version + 1",
+            conflict = NULL,
+            -- Only a change the tab shows moves the version: an echo of this PC's own upload doesn't.
+            version = journal_entries.version + (journal_entries.title IS NOT excluded.title
+                OR journal_entries.body IS NOT excluded.body OR journal_entries.played_at IS NOT excluded.played_at
+                OR journal_entries.duration_minutes IS NOT excluded.duration_minutes
+                OR journal_entries.mood IS NOT excluded.mood
+                OR journal_entries.spoiler_level IS NOT excluded.spoiler_level
+                OR journal_entries.visibility IS NOT excluded.visibility
+                OR journal_entries.deleted_at IS NOT NULL OR journal_entries.conflict IS NOT NULL)",
         params![
             r.id,
             key,
@@ -508,7 +516,12 @@ pub(crate) fn store_review(
             visibility = excluded.visibility, status = excluded.status, published_at = excluded.published_at,
             edited_at = excluded.edited_at, revision = excluded.revision, deleted_at = NULL, dirty = 0,
             scope = excluded.scope, game_id = excluded.game_id, sent = NULL, conflict = NULL,
-            version = reviews.version + 1",
+            -- Only a change the tab shows moves the version: an echo of this PC's own upload doesn't.
+            version = reviews.version + (reviews.title IS NOT excluded.title OR reviews.body IS NOT excluded.body
+                OR reviews.rating IS NOT excluded.rating
+                OR reviews.contains_spoilers IS NOT excluded.contains_spoilers
+                OR reviews.visibility IS NOT excluded.visibility OR reviews.status IS NOT excluded.status
+                OR reviews.deleted_at IS NOT NULL OR reviews.conflict IS NOT NULL)",
         params![
             r.id,
             key,

@@ -812,7 +812,7 @@ impl<S: CredentialStore> Session<S> {
             }
             Err(Refusal::Conflict(Some(current))) => {
                 tx.execute(
-                    &format!("UPDATE {table} SET conflict = ?2, sent = NULL WHERE id = ?1"),
+                    &format!("UPDATE {table} SET conflict = ?2, sent = NULL, version = version + 1 WHERE id = ?1"),
                     params![id, json_of(&Some(&*current))],
                 )?;
                 Ok(Step::Later)
@@ -824,7 +824,9 @@ impl<S: CredentialStore> Session<S> {
             // Purged on Game Journal: the text stays here until the owner chooses.
             Err(Refusal::Api(ApiError::NotFound)) if !sent.create => {
                 tx.execute(
-                    &format!("UPDATE {table} SET conflict = 'null', sent = NULL WHERE id = ?1"),
+                    &format!(
+                        "UPDATE {table} SET conflict = 'null', sent = NULL, version = version + 1 WHERE id = ?1"
+                    ),
                     [id],
                 )?;
                 Ok(Step::Later)
