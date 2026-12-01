@@ -2,10 +2,20 @@
   import { RadioGroup } from 'bits-ui'
   import { tick } from 'svelte'
   import * as api from './api'
-  import { commands, type JournalEntry, type JournalView, type KeepSide, type Review, type ReviewStatus, type SpoilerLevel, type Visibility } from './bindings'
+  import {
+    commands,
+    type JournalEntry,
+    type JournalView,
+    type KeepSide,
+    type Review,
+    type Theirs,
+    type ReviewStatus,
+    type SpoilerLevel,
+    type Visibility,
+  } from './bindings'
   import ActionMenu from './ActionMenu.svelte'
   import ChoiceMenu from './ChoiceMenu.svelte'
-  import { dayValue, editedLabel, entryMeta, fromDayValue, localDay } from './format'
+  import { dayLabel, dayValue, editedLabel, entryMeta, fromDayValue, hoursMinutes, localDay } from './format'
   import { oneDecimal, t } from './i18n'
 
   let {
@@ -24,6 +34,8 @@
 
   type EntryDraft = {
     id: string | null
+    /** When the entry being edited was last edited, as shown; the save is refused if it changed since. */
+    seen: number | null
     title: string
     body: string
     day: string
@@ -35,6 +47,7 @@
   }
   type ReviewDraft = {
     id: string | null
+    seen: number | null
     rating: number | null
     title: string
     body: string
@@ -80,6 +93,7 @@
   function newEntry() {
     entry = {
       id: null,
+      seen: null,
       title: '',
       body: '',
       day: dayValue(localDay(Date.now())),
@@ -96,6 +110,7 @@
     const d = e.durationMinutes
     entry = {
       id: e.id,
+      seen: e.editedAt,
       title: e.title ?? '',
       body: e.body,
       day: e.playedAt === null ? '' : dayValue(e.playedAt),
@@ -110,8 +125,17 @@
 
   function newReview(r: Review | null) {
     review = r
-      ? { id: r.id, rating: r.rating, title: r.title ?? '', body: r.body, spoilers: r.containsSpoilers, visibility: r.visibility, status: r.status }
-      : { id: null, rating: null, title: '', body: '', spoilers: false, visibility: 'private', status: 'draft' }
+      ? {
+          id: r.id,
+          seen: r.editedAt,
+          rating: r.rating,
+          title: r.title ?? '',
+          body: r.body,
+          spoilers: r.containsSpoilers,
+          visibility: r.visibility,
+          status: r.status,
+        }
+      : { id: null, seen: null, rating: null, title: '', body: '', spoilers: false, visibility: 'private', status: 'draft' }
     open('review')
   }
 
@@ -152,8 +176,23 @@
     } catch (e) {
       if (which === 'entry') entryError = api.message(e)
       else reviewError = api.message(e)
+      const code = (e as { code?: string } | null)?.code
+      if (code === 'editedMeanwhile' || code === 'changedBeforeDelete') await reread()
     } finally {
       busy = false
+    }
+  }
+
+  /** Game Journal changed an item meanwhile: show its version, and let the open editor's next Save build on it. */
+  async function reread() {
+    try {
+      const v = await commands.journal(gameKey)
+      onview(v)
+      const e = entry?.id ? v.entries.find((x) => x.id === entry!.id) : undefined
+      if (entry && e) entry.seen = e.editedAt
+      if (review && review.id && v.review?.id === review.id) review.seen = v.review.editedAt
+    } catch {
+      // The error shown already says what happened.
     }
   }
 
@@ -163,7 +202,7 @@
     run(
       'entry',
       () =>
-        commands.saveJournalEntry(gameKey, d.id, {
+        commands.saveJournalEntry(gameKey, d.id, d.seen, {
           title: d.title,
           body: d.body,
           playedAt: fromDayValue(d.day),
@@ -182,7 +221,7 @@
     run(
       'review',
       () =>
-        commands.saveReview(gameKey, d.id, {
+        commands.saveReview(gameKey, d.id, d.seen, {
           title: d.title,
           body: d.body,
           rating: Number.isFinite(d.rating) ? d.rating : null,
@@ -200,9 +239,11 @@
   }
 
   function confirmDelete(which: 'entry' | 'review', id: string) {
+    const shown = which === 'entry' ? view?.entries.find((e) => e.id === id) : view?.review?.id === id ? view.review : undefined
+    const seen = shown?.editedAt ?? 0
     run(
       which,
-      () => (which === 'entry' ? commands.deleteJournalEntry(gameKey, id) : commands.deleteReview(gameKey, id)),
+      () => (which === 'entry' ? commands.deleteJournalEntry(gameKey, id, seen) : commands.deleteReview(gameKey, id, seen)),
       () => {
         confirming = null
         focus(which === 'entry' ? '#journal-new' : '#review-write')
@@ -242,10 +283,35 @@
 
   const visLabel = (v: Visibility) => t(`journal.visibility.${v}`)
 
-  function keepVersion(which: 'entry' | 'review', id: string, keep: KeepSide) {
+  /** The synced fields besides title and text that differ between the two sides, one short line for each. */
+  function differences(item: JournalEntry | Review, theirs: Theirs): [string, string] {
+    const pairs: [string, string][] = []
+    const add = (same: boolean, mine: string, other: string) => {
+      if (!same) pairs.push([mine, other])
+    }
+    const spoilerLevel = (l: SpoilerLevel | null) => `${t('journal.spoilers')}: ${t(`journal.spoiler.${l ?? 'none'}`)}`
+    const rating = (r: number | null) => (r === null ? t('review.noRating') : t('review.ratingNamed', { rating: oneDecimal(r) }))
+    if ('playedAt' in item) {
+      const day = (d: number | null) => (d === null ? t('journal.noDay') : dayLabel(d))
+      const time = (m: number | null) => (m === null ? t('journal.noTime') : hoursMinutes(m))
+      add(item.playedAt === theirs.playedAt, day(item.playedAt), day(theirs.playedAt))
+      add(item.durationMinutes === theirs.durationMinutes, time(item.durationMinutes), time(theirs.durationMinutes))
+      add(item.mood === theirs.mood, item.mood ?? t('journal.noMood'), theirs.mood ?? t('journal.noMood'))
+      add(item.spoilerLevel === theirs.spoilerLevel, spoilerLevel(item.spoilerLevel), spoilerLevel(theirs.spoilerLevel))
+    } else {
+      add(item.rating === theirs.rating, rating(item.rating), rating(theirs.rating))
+      add(item.status === theirs.status, t(`review.${item.status}`), t(`review.${theirs.status ?? 'draft'}`))
+      const spoilers = (on: boolean | null) => t(on ? 'review.containsSpoilers' : 'review.noSpoilers')
+      add(item.containsSpoilers === theirs.containsSpoilers, spoilers(item.containsSpoilers), spoilers(theirs.containsSpoilers))
+    }
+    add(item.visibility === theirs.visibility, visLabel(item.visibility), visLabel(theirs.visibility))
+    return [pairs.map((p) => p[0]).join(' · '), pairs.map((p) => p[1]).join(' · ')]
+  }
+
+  function keepVersion(which: 'entry' | 'review', item: JournalEntry | Review, keep: KeepSide) {
     run(
       which,
-      () => commands.keepVersion(gameKey, id, which === 'review', keep),
+      () => commands.keepVersion(gameKey, item.id, which === 'review', keep, item.conflict?.revision ?? null),
       () => focus(which === 'entry' ? '#journal-new' : 'section[aria-labelledby="review-heading"] .dots, #review-write'),
     )
   }
@@ -256,6 +322,7 @@
   {@const c = item.conflict!}
   {@const mineNewer = c.editedAt !== null && item.editedAt > c.editedAt}
   {@const theirsNewer = c.editedAt !== null && c.editedAt > item.editedAt}
+  {@const diff = !item.deleted && c.theirs ? differences(item, c.theirs) : ['', '']}
   <div class="clash" role="group" aria-labelledby="clash-{item.id}">
     <p class="clash-line" id="clash-{item.id}">{t('journal.conflict')}</p>
     <div class="sides">
@@ -268,6 +335,7 @@
         {#if item.deleted}
           <p class="text gone">{t('journal.deleted')}</p>
         {:else}
+          {#if diff[0]}<p class="diff">{diff[0]}</p>{/if}
           {#if item.title}<h3>{item.title}</h3>{/if}
           <p class="text">{item.body}</p>
         {/if}
@@ -279,6 +347,7 @@
           {#if theirsNewer}<span class="newer">{t('journal.newer')}</span>{/if}
         </p>
         {#if c.theirs}
+          {#if diff[1]}<p class="diff">{diff[1]}</p>{/if}
           {#if c.theirs.title}<h3>{c.theirs.title}</h3>{/if}
           <p class="text">{c.theirs.body}</p>
         {:else}
@@ -287,8 +356,8 @@
       </div>
     </div>
     <div class="act">
-      <button class="chip" disabled={busy} onclick={() => keepVersion(which, item.id, 'thisPc')}>{t('journal.keepThisPc')}</button>
-      <button class="chip" disabled={busy} onclick={() => keepVersion(which, item.id, 'gameJournal')}>{t('journal.keepGameJournal')}</button>
+      <button class="chip" disabled={busy} onclick={() => keepVersion(which, item, 'thisPc')}>{t('journal.keepThisPc')}</button>
+      <button class="chip" disabled={busy} onclick={() => keepVersion(which, item, 'gameJournal')}>{t('journal.keepGameJournal')}</button>
     </div>
   </div>
 {/snippet}
@@ -919,6 +988,12 @@
     border-radius: 999px;
     background: var(--glass-on);
     color: var(--text);
+  }
+
+  .diff {
+    margin: 0 0 4px;
+    font-size: 12px;
+    color: var(--text-2);
   }
 
   .gone {
