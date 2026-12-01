@@ -194,6 +194,8 @@
       const fresh = which === 'entry' ? v.entries.find((x) => x.id === id) : v.review?.id === id ? v.review : undefined
       const draft = which === 'entry' ? entry : review
       if (fresh && draft?.id === id) draft.seen = fresh.version
+      // A delete question asked about the old version; the owner confirms again against the new one.
+      if (confirming === id) confirming = null
     } catch {
       // The error shown already says what happened.
     }
@@ -202,7 +204,9 @@
   function saveEntry() {
     const d = entry
     if (!d) return
-    const duration = durationOf(d.hours, d.minutes)
+    // Text a number field can't parse ("-", "1e") binds as empty; it must not save as no time played.
+    const unparsed = ['#entry-hours', '#entry-minutes'].some((s) => root?.querySelector<HTMLInputElement>(s)?.validity.badInput)
+    const duration = unparsed ? undefined : durationOf(d.hours, d.minutes)
     if (duration === undefined) {
       entryError = t('journal.badDuration')
       return
