@@ -212,7 +212,9 @@ pub async fn detail_art(app: AppHandle, key: String) -> DetailArt {
     };
     let dir = state.dirs.art.join(&key);
     // The game page shows a text title, so the logo art isn't fetched.
-    let hero = cache::resolve(&game.art.hero, &state.http, dir.join("hero")).await;
+    let picks = state.game_journal.artwork();
+    let (hero, file) = crate::gamejournal::artwork::slot(&picks, &key, "hero", &game.art.hero);
+    let hero = cache::resolve(&hero, &state.http, dir.join(file)).await;
     DetailArt {
         hero: hero.and_then(|p| allow(&app, p)),
     }

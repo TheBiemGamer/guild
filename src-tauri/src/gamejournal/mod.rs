@@ -5,6 +5,7 @@
 //! later effect (a profile, a 401, a cleanup) only applies to the generation that started it. Attempts are stopped
 //! without `life`, which a keyring unlock prompt can hold for a while.
 
+pub mod artwork;
 pub mod auth;
 pub mod client;
 pub mod statuses;
@@ -186,6 +187,7 @@ pub struct Session<S> {
     drained: tokio::sync::Notify,
     statuses: statuses::Memory,
     writing: writing::Memory,
+    artwork: artwork::Memory,
 }
 
 impl<S: CredentialStore> Session<S> {
@@ -209,6 +211,7 @@ impl<S: CredentialStore> Session<S> {
             drained: tokio::sync::Notify::new(),
             statuses: statuses::Memory::default(),
             writing: writing::Memory::default(),
+            artwork: artwork::Memory::default(),
         }
     }
 
@@ -406,9 +409,11 @@ impl<S: CredentialStore> Session<S> {
     /// Call with `life` held.
     fn clear_profile(&self) {
         self.clear_avatars(None);
-        let cleared = self
-            .conn()
-            .and_then(|conn| db::set_setting(&conn, &profile_key(), None).map_err(Msg::from));
+        self.clear_artwork();
+        let cleared = self.conn().and_then(|conn| {
+            db::set_setting(&conn, &profile_key(), None)?;
+            artwork::forget(&conn).map_err(Msg::from)
+        });
         if let Err(e) = cleared {
             tracing::warn!("forgetting the Game Journal profile: {e}");
         }

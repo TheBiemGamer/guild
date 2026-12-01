@@ -3,6 +3,7 @@
 import { Channel, convertFileSrc } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { open } from '@tauri-apps/plugin-dialog'
+import { artwork } from './artwork.svelte.ts'
 import {
   commands,
   type Action,
@@ -188,6 +189,13 @@ export const clearCache = async () => {
 
 /** Local files come back as paths; the webview loads them through the asset protocol. */
 export const url = (path: string | null) => (path ? convertFileSrc(path) : null)
+
+/** The library's art version (`Library.artwork`): a new one forgets the remembered covers, and covers ask again. */
+export function setArtwork(version: number) {
+  if (version === artwork.version) return
+  covers.clear()
+  artwork.version = version
+}
 
 // Remounted cards (virtual scrolling) reuse the answer instead of asking again.
 // "No art" isn't kept, so a later rescan that finds art can still show it.

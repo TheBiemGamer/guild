@@ -666,6 +666,8 @@ export type Library = {
 	amazonAttention: boolean,
 	/**  Game Journal signed Guild out. */
 	gameJournalAttention: boolean,
+	/**  Raised when Game Journal's art changed, so covers are asked again. */
+	artwork: number,
 	/**  The stores the whole library has a game from, in toolbar order; games the owner added don't count. */
 	stores: Store[],
 	/**  For the sidebar's rows. */
