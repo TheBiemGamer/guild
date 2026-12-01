@@ -15,6 +15,7 @@ use super::{
 use crate::cache;
 use crate::downloads::{DOWNLOAD_QUEUE, Job, Queue, QueueView, QueuedAction};
 use crate::entries::{self, Entry};
+use crate::gamejournal::artwork;
 use crate::gamesdb;
 use crate::igdb;
 use crate::info::{self, GameInfo};
@@ -212,7 +213,9 @@ pub async fn detail_art(app: AppHandle, key: String) -> DetailArt {
     };
     let dir = state.dirs.art.join(&key);
     // The game page shows a text title, so the logo art isn't fetched.
-    let hero = cache::resolve(&game.art.hero, &state.http, dir.join("hero")).await;
+    let picks = state.game_journal.artwork();
+    let images = artwork::slot(&picks, &key, "hero", &game.art.hero);
+    let hero = artwork::resolve(&images, &state.http, &dir).await;
     DetailArt {
         hero: hero.and_then(|p| allow(&app, p)),
     }

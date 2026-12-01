@@ -4,7 +4,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use reqwest::header::{CONTENT_TYPE, HeaderMap};
+use reqwest::header::{CONTENT_TYPE, ETAG, HeaderMap, IF_NONE_MATCH};
 use reqwest::{Method, StatusCode, Url};
 use serde::Deserialize;
 
@@ -310,6 +310,25 @@ impl From<ApiError> for Refusal {
     }
 }
 
+/// A game's art chosen on Game Journal, for its copy keys; `None` keeps the store's art for that slot.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtworkItem {
+    pub copy_keys: Vec<String>,
+    pub cover_url: Option<String>,
+    pub backdrop_url: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Artwork {
+    /// `304`: the set sent with this ETag still holds.
+    Unchanged,
+    Changed {
+        etag: Option<String>,
+        items: Vec<ArtworkItem>,
+    },
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Poll {
     Approved(Token),
@@ -527,6 +546,57 @@ impl Client {
             }
             e => Refusal::Api(e),
         })
+    }
+
+    /// `GET /api/v1/artwork`, conditional on `etag`. A server without the route answers an empty set.
+    pub async fn artwork(&self, etag: Option<&str>) -> Result<Artwork, ApiError> {
+        #[derive(Deserialize)]
+        struct Answer {
+            items: Vec<ArtworkItem>,
+        }
+        let mut request = self.http.get(self.url("/api/v1/artwork"));
+        if let Some(etag) = etag {
+            request = request.header(IF_NONE_MATCH, etag);
+        }
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token.expose());
+        }
+        let response = request.send().await.map_err(|_| ApiError::Unreachable)?;
+        let status = response.status();
+        if status == StatusCode::NOT_MODIFIED {
+            return Ok(Artwork::Unchanged);
+        }
+        if status.is_redirection() {
+            return Err(ApiError::BadAnswer);
+        }
+        if !status.is_success() {
+            let wait = retry_after(response.headers());
+            let body = response.bytes().await.unwrap_or_default();
+            return match api_error(status, &body, wait) {
+                ApiError::NotFound => Ok(Artwork::Changed {
+                    etag: None,
+                    items: Vec::new(),
+                }),
+                e => Err(e),
+            };
+        }
+        let etag = response
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let answer: Answer = response.json().await.map_err(|_| ApiError::BadAnswer)?;
+        Ok(Artwork::Changed {
+            etag,
+            items: answer.items,
+        })
+    }
+
+    /// An art URL from Game Journal as Guild may fetch it: https, or on this server itself.
+    pub fn art_url(&self, url: &str) -> Option<String> {
+        let url = self.server.join(url).ok()?;
+        let allowed = url.scheme() == "https" || url.origin() == self.server.origin();
+        (allowed && url.username().is_empty() && url.password().is_none()).then(|| url.into())
     }
 
     /// Where to fetch an avatar: this server, or a known avatar host over https, never with credentials in it.
@@ -1030,6 +1100,76 @@ mod tests {
             assert_eq!(stale.me().await, Err(ApiError::Unauthorized));
             assert_eq!(stale.sign_out().await, Err(ApiError::Unauthorized));
         });
+    }
+
+    #[test]
+    fn artwork_is_conditional_and_a_missing_route_means_none() {
+        let (origin, server) = serve(vec![
+            reply(
+                "200 OK",
+                "ETag: \"v1\"\r\n",
+                r#"{"items":[{"copyKeys":["steam-268050","epic-abc"],"coverUrl":"https://cdn.example/c.jpg","backdropUrl":null}]}"#,
+            ),
+            "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n".to_string(),
+            reply("404 Not Found", "", "<html>Not found</html>"),
+            reply("401 Unauthorized", "", &body("unauthorized")),
+        ]);
+        let client = Client::new(&origin, Some(Token::new("tok".into()))).unwrap();
+        tauri::async_runtime::block_on(async {
+            assert_eq!(
+                client.artwork(None).await,
+                Ok(Artwork::Changed {
+                    etag: Some("\"v1\"".into()),
+                    items: vec![ArtworkItem {
+                        copy_keys: vec!["steam-268050".into(), "epic-abc".into()],
+                        cover_url: Some("https://cdn.example/c.jpg".into()),
+                        backdrop_url: None,
+                    }],
+                })
+            );
+            assert_eq!(client.artwork(Some("\"v1\"")).await, Ok(Artwork::Unchanged));
+            assert_eq!(
+                client.artwork(Some("\"v1\"")).await,
+                Ok(Artwork::Changed {
+                    etag: None,
+                    items: Vec::new()
+                })
+            );
+            assert_eq!(client.artwork(None).await, Err(ApiError::Unauthorized));
+        });
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("GET /api/v1/artwork "));
+        assert!(!requests[0].to_ascii_lowercase().contains("if-none-match"));
+        assert!(
+            requests[1]
+                .to_ascii_lowercase()
+                .contains("if-none-match: \"v1\"")
+        );
+        assert!(
+            requests[1]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer tok")
+        );
+    }
+
+    #[test]
+    fn art_urls_are_https_or_the_server() {
+        let client = Client::new(DEFAULT_SERVER, None).unwrap();
+        assert_eq!(
+            client.art_url("https://cdn.example/c.jpg").as_deref(),
+            Some("https://cdn.example/c.jpg")
+        );
+        assert_eq!(
+            client.art_url("/uploads/c.jpg").as_deref(),
+            Some("https://journal.biem.cloud/uploads/c.jpg")
+        );
+        for bad in [
+            "http://cdn.example/c.jpg",
+            "file:///etc/passwd",
+            "https://u:p@cdn.example/c.jpg",
+        ] {
+            assert_eq!(client.art_url(bad), None, "{bad}");
+        }
     }
 
     #[test]

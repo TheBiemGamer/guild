@@ -83,12 +83,13 @@ fn open(url: &str) -> Res<()> {
     crate::platform::open_url(url).map_err(Msg::from)
 }
 
-/// The library carries the dot, so the next poll re-reads it when `work` moved the dot.
+/// The library carries the dot and the art version, so the next poll re-reads it when `work` moved either.
 async fn publish<T>(app: &AppHandle, work: impl Future<Output = T>) -> T {
     let state = app.state::<AppState>();
-    let before = state.game_journal.attention();
+    let journal = &state.game_journal;
+    let before = (journal.attention(), journal.artwork_version());
     let result = work.await;
-    if state.game_journal.attention() != before {
+    if (journal.attention(), journal.artwork_version()) != before {
         state.lock().library_changed = true;
     }
     result
@@ -293,6 +294,7 @@ async fn sync(app: &AppHandle) {
         })
     };
     let (statuses, writing) = publish(app, session.sync(cards, still)).await;
+    publish(app, state.game_journal.sync_artwork()).await;
     if writing && let Err(e) = app.emit_to("main", JOURNAL_SYNCED, ()) {
         tracing::warn!("telling the Journal tab: {e}");
     }

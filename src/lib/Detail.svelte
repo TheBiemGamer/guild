@@ -43,6 +43,7 @@
   import { DropdownMenu, Tabs } from 'bits-ui'
   import { onMount, tick, untrack } from 'svelte'
   import * as api from './api'
+  import { artwork } from './artwork.svelte.ts'
   import type { ActOptions } from './api'
   import {
     commands,
@@ -180,11 +181,32 @@
     }
   })
 
+  // New Game Journal art reloads the hero and tint only; the shown hero stays until the new one comes.
+  let artKey = ''
+  $effect(() => {
+    const key = gameKey
+    void artwork.version
+    let alive = true
+    if (key !== artKey) {
+      artKey = key
+      art = { hero: null }
+      heroLoaded = false
+    }
+    api.detailArt(key).then((a) => {
+      if (!alive) return
+      art = a
+      if (a.hero) ontint(a.hero)
+      // No wide art: the cover still gives the page its colour.
+      else api.cover(key).then((c) => alive && ontint(c?.src ?? null))
+    })
+    return () => {
+      alive = false
+    }
+  })
+
   $effect(() => {
     const key = gameKey
     let alive = true
-    art = { hero: null }
-    heroLoaded = false
     info = undefined
     shots = undefined
     ttb = undefined
@@ -199,13 +221,6 @@
       (d) => alive && (steamDlc = d ?? []),
       () => {},
     )
-    api.detailArt(key).then((a) => {
-      if (!alive) return
-      art = a
-      if (a.hero) ontint(a.hero)
-      // No wide art: the cover still gives the page its colour.
-      else api.cover(key).then((c) => alive && ontint(c?.src ?? null))
-    })
     api.gameInfo(key).then(
       (i) => {
         if (!alive) return

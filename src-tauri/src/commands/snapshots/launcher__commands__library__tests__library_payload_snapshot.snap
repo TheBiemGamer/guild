@@ -81,6 +81,7 @@ expression: library
   "amazon": null,
   "amazonAttention": false,
   "gameJournalAttention": false,
+  "artwork": 0,
   "stores": [
     "steam",
     "epic",

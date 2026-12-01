@@ -2,6 +2,7 @@
   import { untrack } from 'svelte'
   import { logoFile, storeNames } from './StoreIcon.svelte'
   import { cover, prefetch, type QueueState } from './api'
+  import { artwork } from './artwork.svelte.ts'
   import type { Card, Cover, Progress } from './bindings'
   import { t } from './i18n'
   import { settingUpLabel } from './format'
@@ -77,10 +78,16 @@
   // reset the cover, or every card drops and refades its art on each row.
   const gameKey = $derived(game.key)
 
+  let shownKey = ''
   $effect(() => {
     const key = gameKey
-    art = undefined
-    loaded = false
+    // New Game Journal art asks again, keeping the shown cover until the new one comes.
+    void artwork.version
+    if (key !== shownKey) {
+      shownKey = key
+      art = undefined
+      loaded = false
+    }
     // A card recycled for another game must not show the old game's cover.
     cover(
       key,

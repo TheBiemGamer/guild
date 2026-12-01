@@ -190,6 +190,19 @@ mod tests {
     }
 
     #[test]
+    fn webp_art_gets_a_thumbnail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        // Downloaded art has no extension, so the format comes from the bytes.
+        let src = dir.join("gj-cover");
+        image::RgbImage::from_pixel(600, 900, image::Rgb([10, 20, 30]))
+            .save_with_format(&src, image::ImageFormat::WebP)
+            .unwrap();
+        let (path, _) = thumbnail(&src, dir, "w").unwrap();
+        assert_eq!(image::image_dimensions(path).unwrap(), (THUMB_W, THUMB_H));
+    }
+
+    #[test]
     fn thumbnail_writes_average_color() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();

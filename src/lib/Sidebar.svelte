@@ -3,6 +3,7 @@
   import { MediaQuery } from 'svelte/reactivity'
   import { mergeProps } from 'bits-ui'
   import * as api from './api'
+  import { artwork } from './artwork.svelte.ts'
   import { onOpenDownloads } from './api'
   import { commands, type Card, type Collection, type Counts, type PlayStatus, type Progress, type QueueView } from './bindings'
   import { collectionFilter, STATUSES, statusFilter } from './filters'
@@ -134,12 +135,16 @@
   /** Cover art by entry key, asked after the grid's first covers and ordered after the grid's cards. */
   let art = $state<Record<string, string | null>>({})
   let asked = 0
+  let artAsked = -1
   $effect(() => {
     if (!coversReady) return
+    // New Game Journal art: every cover is asked again.
+    const again = artwork.version !== artAsked
+    artAsked = artwork.version
     for (const c of collections)
       for (const key of c.covers) {
-        if (key in art) continue
-        art[key] = null
+        if (key in art && !again) continue
+        art[key] ??= null
         api.cover(key, games.length + asked++).then((found) => (art[key] = found?.src ?? null))
       }
   })

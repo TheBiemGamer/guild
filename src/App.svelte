@@ -84,6 +84,7 @@
     amazon: null,
     amazonAttention: false,
     gameJournalAttention: false,
+    artwork: 0,
     stores: [],
     counts: { library: 0, favorites: 0, hidden: 0, playing: 0, backlog: 0, beaten: 0, dropped: 0 },
   })
@@ -160,6 +161,7 @@
     if (n !== loads) return
     lib = got
     libView = asked
+    api.setArtwork(got.artwork)
     version++
     // A store the toolbar no longer offers (logged out, or the only one left) stops filtering; so does Has.
     const multi = lib.stores.length > 1

@@ -13,6 +13,7 @@ use crate::bench;
 use crate::cache;
 use crate::entries::{self, Entry};
 use crate::epic_playtime;
+use crate::gamejournal::artwork;
 use crate::library::epic;
 use crate::library::steam::{self, owned_games, with_owned};
 use crate::library::tool::StoreLogin;
@@ -108,6 +109,8 @@ pub struct Library {
     amazon_attention: bool,
     /// Game Journal signed Guild out.
     game_journal_attention: bool,
+    /// Raised when Game Journal's art changed, so covers are asked again.
+    artwork: u64,
     /// The stores the whole library has a game from, in toolbar order; games the owner added don't count.
     stores: Vec<ProviderKind>,
     /// For the sidebar's rows.
@@ -221,6 +224,7 @@ pub fn library(
         amazon: s.amazon_login,
         amazon_attention,
         game_journal_attention: state.game_journal.attention(),
+        artwork: state.game_journal.artwork_version(),
         stores: stores_in_use(&s.games),
         counts: sidebar_counts(&s.entries, &s.games, &s.lists),
     }
@@ -313,6 +317,7 @@ pub async fn load_cache(app: AppHandle) -> Res<ViewPrefs> {
         let ttb = crate::igdb::all_normally(&conn);
         let lists = cache::db::lists(&conn)?;
         state.game_journal.load_attention(&conn);
+        state.game_journal.load_artwork(&conn);
         let mut s = state.lock();
         s.ttb = ttb;
         s.lists = lists;
@@ -1198,11 +1203,16 @@ pub async fn cover(app: AppHandle, key: String) -> Option<Cover> {
     let game = state.first_copy(&key)?;
     let key = game.key();
     let art_dir = state.dirs.art.join(&key);
-    for (slot, image) in [("cover", &game.art.cover), ("header", &game.art.header)] {
-        let Some(src) = cache::resolve(image, &state.http, art_dir.join(slot)).await else {
+    let picks = state.game_journal.artwork();
+    let slots = [("cover", &game.art.cover), ("header", &game.art.header)];
+    for (image, file) in slots
+        .into_iter()
+        .flat_map(|(slot, image)| artwork::slot(&picks, &key, slot, image))
+    {
+        let Some(src) = cache::resolve(&image, &state.http, art_dir.join(&file)).await else {
             continue;
         };
-        let (thumbs, thumb_key) = (state.dirs.thumbs.clone(), thumb_key(&game, slot, &src));
+        let (thumbs, thumb_key) = (state.dirs.thumbs.clone(), thumb_key(&game, &file, &src));
         match blocking(move || cache::thumbnail(&src, &thumbs, &thumb_key)).await {
             Ok((path, color)) => return allow(&app, path).map(|src| Cover { src, color }),
             Err(e) => tracing::warn!("thumbnail {key}: {e}"),
@@ -1212,7 +1222,7 @@ pub async fn cover(app: AppHandle, key: String) -> Option<Cover> {
 }
 
 /// The thumbnail's cache key. An added game's cover can be replaced under the same path, so its key carries
-/// the file's modified time; store art never changes under its key.
+/// the file's modified time; store art never changes under its key, and Game Journal's art is named by its URL.
 fn thumb_key(game: &Game, slot: &str, src: &std::path::Path) -> String {
     let modified = || {
         src.metadata()
@@ -1247,14 +1257,14 @@ pub async fn featured(app: AppHandle) -> Option<Featured> {
         let s = state.lock();
         featured_pick(&s.games, &s.entries, &s.lists)?
     };
-    let dir = state.dirs.art.join(game.key());
-    let mut hero = None;
-    for (slot, image) in [("hero", &game.art.hero), ("cover", &game.art.cover)] {
-        if let Some(path) = cache::resolve(image, &state.http, dir.join(slot)).await {
-            hero = allow(&app, path);
-            break;
-        }
-    }
+    let key = game.key();
+    let dir = state.dirs.art.join(&key);
+    let picks = state.game_journal.artwork();
+    let mut images = artwork::slot(&picks, &key, "hero", &game.art.hero);
+    images.extend(artwork::slot(&picks, &key, "cover", &game.art.cover));
+    let hero = artwork::resolve(&images, &state.http, &dir)
+        .await
+        .and_then(|path| allow(&app, path));
     Some(Featured {
         key: card.key,
         chosen: card.chosen,
@@ -1976,6 +1986,7 @@ mod tests {
             amazon: None,
             amazon_attention: false,
             game_journal_attention: false,
+            artwork: 0,
             stores: stores_in_use(&games),
             counts: sidebar_counts(&entries, &games, &lists),
         };
