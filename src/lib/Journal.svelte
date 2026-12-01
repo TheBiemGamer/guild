@@ -8,6 +8,7 @@
     type JournalView,
     type KeepSide,
     type Review,
+    type Seen,
     type Theirs,
     type ReviewStatus,
     type SpoilerLevel,
@@ -35,7 +36,7 @@
   type EntryDraft = {
     id: string | null
     /** When the entry being edited was last edited, as shown; the save is refused if it changed since. */
-    seen: number | null
+    seen: Seen | null
     title: string
     body: string
     day: string
@@ -47,7 +48,7 @@
   }
   type ReviewDraft = {
     id: string | null
-    seen: number | null
+    seen: Seen | null
     rating: number | null
     title: string
     body: string
@@ -85,6 +86,13 @@
     shown = {}
   })
 
+  // The item being edited is gone (deleted on Game Journal, or another account's): its text stays as a new one.
+  $effect(() => {
+    if (!view) return
+    if (entry?.id && !view.entries.some((e) => e.id === entry!.id)) entry = { ...entry, id: null, seen: null }
+    if (review?.id && view.review?.id !== review.id) review = { ...review, id: null, seen: null }
+  })
+
   async function focus(selector: string) {
     await tick()
     root?.querySelector<HTMLElement>(selector)?.focus()
@@ -110,7 +118,7 @@
     const d = e.durationMinutes
     entry = {
       id: e.id,
-      seen: e.editedAt,
+      seen: { editedAt: e.editedAt, revision: e.revision },
       title: e.title ?? '',
       body: e.body,
       day: e.playedAt === null ? '' : dayValue(e.playedAt),
@@ -127,7 +135,7 @@
     review = r
       ? {
           id: r.id,
-          seen: r.editedAt,
+          seen: { editedAt: r.editedAt, revision: r.revision },
           rating: r.rating,
           title: r.title ?? '',
           body: r.body,
@@ -167,7 +175,8 @@
     return h === null && m === null ? null : (h ?? 0) * 60 + (m ?? 0)
   }
 
-  async function run(which: 'entry' | 'review', call: () => Promise<JournalView>, after: () => void = () => {}) {
+  /** Runs a change of item `id` (null for a new one); a refusal because it changed meanwhile shows its new version. */
+  async function run(which: 'entry' | 'review', id: string | null, call: () => Promise<JournalView>, after: () => void = () => {}) {
     if (busy) return
     busy = true
     try {
@@ -177,20 +186,20 @@
       if (which === 'entry') entryError = api.message(e)
       else reviewError = api.message(e)
       const code = (e as { code?: string } | null)?.code
-      if (code === 'editedMeanwhile' || code === 'changedBeforeDelete') await reread()
+      if (id && (code === 'editedMeanwhile' || code === 'changedBeforeDelete')) await reread(which, id)
     } finally {
       busy = false
     }
   }
 
-  /** Game Journal changed an item meanwhile: show its version, and let the open editor's next Save build on it. */
-  async function reread() {
+  /** Game Journal changed item `id` meanwhile: show its version, and let only its own open editor build on it. */
+  async function reread(which: 'entry' | 'review', id: string) {
     try {
       const v = await commands.journal(gameKey)
       onview(v)
-      const e = entry?.id ? v.entries.find((x) => x.id === entry!.id) : undefined
-      if (entry && e) entry.seen = e.editedAt
-      if (review && review.id && v.review?.id === review.id) review.seen = v.review.editedAt
+      const fresh = which === 'entry' ? v.entries.find((x) => x.id === id) : v.review?.id === id ? v.review : undefined
+      const draft = which === 'entry' ? entry : review
+      if (fresh && draft?.id === id) draft.seen = { editedAt: fresh.editedAt, revision: fresh.revision }
     } catch {
       // The error shown already says what happened.
     }
@@ -201,6 +210,7 @@
     if (!d) return
     run(
       'entry',
+      d.id,
       () =>
         commands.saveJournalEntry(gameKey, d.id, d.seen, {
           title: d.title,
@@ -220,6 +230,7 @@
     if (!d) return
     run(
       'review',
+      d.id,
       () =>
         commands.saveReview(gameKey, d.id, d.seen, {
           title: d.title,
@@ -240,9 +251,10 @@
 
   function confirmDelete(which: 'entry' | 'review', id: string) {
     const shown = which === 'entry' ? view?.entries.find((e) => e.id === id) : view?.review?.id === id ? view.review : undefined
-    const seen = shown?.editedAt ?? 0
+    const seen: Seen = shown ? { editedAt: shown.editedAt, revision: shown.revision } : { editedAt: 0, revision: null }
     run(
       which,
+      id,
       () => (which === 'entry' ? commands.deleteJournalEntry(gameKey, id, seen) : commands.deleteReview(gameKey, id, seen)),
       () => {
         confirming = null
@@ -311,6 +323,7 @@
   function keepVersion(which: 'entry' | 'review', item: JournalEntry | Review, keep: KeepSide) {
     run(
       which,
+      item.id,
       () => commands.keepVersion(gameKey, item.id, which === 'review', keep, item.conflict?.revision ?? null),
       () => focus(which === 'entry' ? '#journal-new' : 'section[aria-labelledby="review-heading"] .dots, #review-write'),
     )

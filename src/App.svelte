@@ -737,6 +737,7 @@
             ontint={(url) => (tint = url)}
             onedit={openAddGame}
             conflict={saveConflict}
+            {settingsOpen}
           />
         {/if}
       </div>

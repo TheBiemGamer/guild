@@ -80,6 +80,8 @@ pub struct JournalEntry {
     /// Deleted on this PC; shown only while in conflict.
     pub deleted: bool,
     pub conflict: Option<SyncConflict>,
+    /// Game Journal's revision of it, none until acknowledged; with `edited_at`, the version an edit is checked against.
+    pub revision: Option<i64>,
 }
 
 /// Changed on this PC and on Game Journal: Game Journal's side, until the owner keeps one.
@@ -142,6 +144,8 @@ pub struct Review {
     /// Deleted on this PC; shown only while in conflict.
     pub deleted: bool,
     pub conflict: Option<SyncConflict>,
+    /// Game Journal's revision of it, none until acknowledged; with `edited_at`, the version an edit is checked against.
+    pub revision: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize, specta::Type)]
@@ -258,20 +262,20 @@ fn marks(n: usize) -> String {
     vec!["?"; n].join(", ")
 }
 
-/// A live (not deleted) row's key and when it was last edited, if the writer may reach it.
+/// A live (not deleted) row's key, if the writer may reach it.
 fn live(
     conn: &Connection,
     table: &'static str,
     id: &str,
     scope: Option<&str>,
-) -> rusqlite::Result<Option<(String, i64)>> {
+) -> rusqlite::Result<Option<String>> {
     conn.query_row(
         &format!(
-            "SELECT key, edited_at FROM {table} WHERE id = ?1 AND deleted_at IS NULL AND {}",
+            "SELECT key FROM {table} WHERE id = ?1 AND deleted_at IS NULL AND {}",
             reachable(2)
         ),
         params![id, scope],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| r.get(0),
     )
     .optional()
 }
@@ -282,22 +286,24 @@ fn delete(
     conn: &Connection,
     table: &'static str,
     id: &str,
-    seen: i64,
+    seen: Seen,
     now_ms: i64,
 ) -> Result<(), Error> {
     let gone = conn.execute(
         &format!(
             "DELETE FROM {table}
-            WHERE id = ?1 AND edited_at = ?2 AND revision IS NULL AND sent IS NULL AND conflict IS NULL"
+            WHERE id = ?1 AND edited_at = ?2 AND revision IS ?3 AND revision IS NULL AND sent IS NULL
+                AND conflict IS NULL"
         ),
-        params![id, seen],
+        params![id, seen.edited_at, seen.revision],
     )?;
     if gone == 0 {
         let marked = conn.execute(
             &format!(
-                "UPDATE {table} SET deleted_at = ?3, edited_at = ?3, dirty = 1 WHERE id = ?1 AND edited_at = ?2"
+                "UPDATE {table} SET deleted_at = ?3, edited_at = ?3, dirty = 1
+                WHERE id = ?1 AND edited_at = ?2 AND revision IS ?4"
             ),
-            params![id, seen, now_ms],
+            params![id, seen.edited_at, now_ms, seen.revision],
         )?;
         if marked == 0 {
             return Err(msg!(changedBeforeDelete).into());
@@ -354,6 +360,14 @@ fn played_day(iso: Option<&str>) -> Option<i64> {
     Some(s - s.rem_euclid(DAY))
 }
 
+/// The version of an entry or review the owner saw: a local edit changes `edited_at`, a pulled one `revision`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct Seen {
+    pub edited_at: i64,
+    pub revision: Option<i64>,
+}
+
 /// Who writes, and when: the account signed in (`None` when signed out). Signed in, rows another account synced are
 /// out of reach.
 #[derive(Clone, Copy, Debug)]
@@ -385,6 +399,7 @@ fn entry_row_at(r: &Row, at: usize) -> rusqlite::Result<JournalEntry> {
         edited_at: r.get(at + 9)?,
         deleted: r.get::<_, Option<i64>>(at + 10)?.is_some(),
         conflict: conflict(r.get(at + 11)?),
+        revision: r.get(at + 12)?,
     })
 }
 
@@ -403,14 +418,15 @@ fn review_row(r: &Row) -> rusqlite::Result<(String, Review)> {
             edited_at: r.get(9)?,
             deleted: r.get::<_, Option<i64>>(10)?.is_some(),
             conflict: conflict(r.get(11)?),
+            revision: r.get(12)?,
         },
     ))
 }
 
 const ENTRY_COLUMNS: &str = "id, title, body, played_at, duration_minutes, mood, spoiler_level, visibility, \
-    written_at, edited_at, deleted_at, conflict";
+    written_at, edited_at, deleted_at, conflict, revision";
 const REVIEW_COLUMNS: &str = "key, id, title, body, rating, contains_spoilers, visibility, status, published_at, \
-    edited_at, deleted_at, conflict";
+    edited_at, deleted_at, conflict, revision";
 
 /// An entry by id, a tombstone too, with its key.
 pub(crate) fn entry(
@@ -568,7 +584,7 @@ pub fn view(conn: &Connection, keys: &[String], scope: Option<&str>) -> Result<J
 pub fn save_entry(
     conn: &Connection,
     keys: &[String],
-    edit: Option<(&str, i64)>,
+    edit: Option<(&str, Seen)>,
     fields: &EntryFields,
     w: Writer,
 ) -> Result<String, Error> {
@@ -598,13 +614,13 @@ pub fn save_entry(
         return Ok(id);
     };
     match live(conn, "journal_entries", id, w.scope)? {
-        Some((key, _)) if keys.contains(&key) => {}
+        Some(key) if keys.contains(&key) => {}
         _ => return Err(msg!(journalEntryGone).into()),
     }
     let changed = conn.execute(
         "UPDATE journal_entries SET title = ?2, body = ?3, played_at = ?4, duration_minutes = ?5, mood = ?6,
             spoiler_level = ?7, visibility = ?8, edited_at = ?9, dirty = 1, scope = coalesce(scope, ?11)
-        WHERE id = ?1 AND edited_at = ?10",
+        WHERE id = ?1 AND edited_at = ?10 AND revision IS ?12",
         params![
             id,
             e.title,
@@ -615,8 +631,9 @@ pub fn save_entry(
             spoiler,
             visibility,
             now_ms,
-            seen,
-            w.scope
+            seen.edited_at,
+            w.scope,
+            seen.revision
         ],
     )?;
     if changed == 0 {
@@ -629,13 +646,11 @@ pub fn save_entry(
 pub fn delete_entry(
     conn: &Connection,
     keys: &[String],
-    (id, seen): (&str, i64),
+    (id, seen): (&str, Seen),
     w: Writer,
 ) -> Result<(), Error> {
     match live(conn, "journal_entries", id, w.scope)? {
-        Some((key, _)) if keys.contains(&key) => {
-            delete(conn, "journal_entries", id, seen, w.now_ms)
-        }
+        Some(key) if keys.contains(&key) => delete(conn, "journal_entries", id, seen, w.now_ms),
         _ => Err(msg!(journalEntryGone).into()),
     }
 }
@@ -646,7 +661,7 @@ pub fn delete_entry(
 pub fn save_review(
     conn: &Connection,
     keys: &[String],
-    edit: Option<(&str, i64)>,
+    edit: Option<(&str, Seen)>,
     fields: &ReviewFields,
     w: Writer,
 ) -> Result<String, Error> {
@@ -692,14 +707,14 @@ pub fn save_review(
         return Ok(id);
     };
     match live(conn, "reviews", id, w.scope)? {
-        Some((key, _)) if key == keys[0] => {}
+        Some(key) if key == keys[0] => {}
         _ => return Err(msg!(reviewGone).into()),
     }
     let changed = conn.execute(
         "UPDATE reviews SET title = ?2, body = ?3, rating = ?4, contains_spoilers = ?5, visibility = ?6,
             status = ?7, published_at = CASE WHEN ?7 = 'published' THEN coalesce(published_at, ?8) END,
             edited_at = ?8, dirty = 1, scope = coalesce(scope, ?10)
-        WHERE id = ?1 AND edited_at = ?9",
+        WHERE id = ?1 AND edited_at = ?9 AND revision IS ?11",
         params![
             id,
             title,
@@ -709,8 +724,9 @@ pub fn save_review(
             visibility,
             status,
             now_ms,
-            seen,
-            w.scope
+            seen.edited_at,
+            w.scope,
+            seen.revision
         ],
     )?;
     if changed == 0 {
@@ -723,11 +739,11 @@ pub fn save_review(
 pub fn delete_review(
     conn: &Connection,
     keys: &[String],
-    (id, seen): (&str, i64),
+    (id, seen): (&str, Seen),
     w: Writer,
 ) -> Result<(), Error> {
     match live(conn, "reviews", id, w.scope)? {
-        Some((key, _)) if key == keys[0] => delete(conn, "reviews", id, seen, w.now_ms),
+        Some(key) if key == keys[0] => delete(conn, "reviews", id, seen, w.now_ms),
         _ => Err(msg!(reviewGone).into()),
     }
 }
@@ -779,13 +795,29 @@ mod tests {
     }
 
     /// When the row was last edited, as the UI showed it.
-    fn seen(conn: &Connection, id: &str) -> i64 {
+    fn seen(conn: &Connection, id: &str) -> Seen {
         conn.query_row(
-            "SELECT edited_at FROM journal_entries WHERE id = ?1 UNION SELECT edited_at FROM reviews WHERE id = ?1",
+            "SELECT edited_at, revision FROM journal_entries WHERE id = ?1
+            UNION SELECT edited_at, revision FROM reviews WHERE id = ?1",
             [id],
-            |r| r.get(0),
+            |r| {
+                Ok(Seen {
+                    edited_at: r.get(0)?,
+                    revision: r.get(1)?,
+                })
+            },
         )
-        .unwrap_or(0)
+        .unwrap_or(Seen {
+            edited_at: 0,
+            revision: None,
+        })
+    }
+
+    fn at(edited_at: i64) -> Seen {
+        Seen {
+            edited_at,
+            revision: None,
+        }
     }
 
     fn msg_of(e: Error) -> String {
@@ -1140,13 +1172,19 @@ mod tests {
             params![NOW + 7, id],
         )
         .unwrap();
-        let stale = Some((id.as_str(), NOW));
+        let stale = Some((
+            id.as_str(),
+            Seen {
+                edited_at: NOW,
+                revision: None,
+            },
+        ));
         assert_eq!(
             msg_of(save_entry(&conn, &card, stale, &fields("mine"), w(NOW + 9)).unwrap_err()),
             "editedMeanwhile"
         );
         assert_eq!(
-            msg_of(delete_entry(&conn, &card, (&id, NOW), w(NOW + 9)).unwrap_err()),
+            msg_of(delete_entry(&conn, &card, (&id, at(NOW)), w(NOW + 9)).unwrap_err()),
             "changedBeforeDelete"
         );
         assert_eq!(
@@ -1156,7 +1194,7 @@ mod tests {
         save_entry(
             &conn,
             &card,
-            Some((&id, NOW + 7)),
+            Some((&id, at(NOW + 7))),
             &fields("mine"),
             w(NOW + 9),
         )
@@ -1168,12 +1206,45 @@ mod tests {
             .unwrap();
         assert_eq!(
             msg_of(
-                save_review(&conn, &card, Some((&r, NOW)), &review("x"), w(NOW + 9)).unwrap_err()
+                save_review(&conn, &card, Some((&r, at(NOW))), &review("x"), w(NOW + 9))
+                    .unwrap_err()
             ),
             "editedMeanwhile"
         );
         assert_eq!(
-            msg_of(delete_review(&conn, &card, (&r, NOW), w(NOW + 9)).unwrap_err()),
+            msg_of(delete_review(&conn, &card, (&r, at(NOW)), w(NOW + 9)).unwrap_err()),
+            "changedBeforeDelete"
+        );
+    }
+
+    #[test]
+    fn a_pulled_change_with_the_same_edit_time_still_refuses_a_stale_save() {
+        let (_tmp, conn) = db();
+        let card = keys(&["steam-1"]);
+        let id = save_entry(&conn, &card, None, &fields("shown"), w(NOW)).unwrap();
+        conn.execute("UPDATE journal_entries SET revision = 1, dirty = 0", [])
+            .unwrap();
+        let shown = seen(&conn, &id);
+        conn.execute(
+            "UPDATE journal_entries SET revision = 2, body = 'from the web'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            msg_of(
+                save_entry(
+                    &conn,
+                    &card,
+                    Some((&id, shown)),
+                    &fields("mine"),
+                    w(NOW + 9)
+                )
+                .unwrap_err()
+            ),
+            "editedMeanwhile"
+        );
+        assert_eq!(
+            msg_of(delete_entry(&conn, &card, (&id, shown), w(NOW + 9)).unwrap_err()),
             "changedBeforeDelete"
         );
     }
@@ -1195,13 +1266,19 @@ mod tests {
         assert!(v.entries.is_empty() && v.review.is_none() && v.others.is_empty());
         assert_eq!(
             msg_of(
-                save_entry(&conn, &card, Some((&entry, NOW)), &fields("x"), a(NOW + 1))
-                    .unwrap_err()
+                save_entry(
+                    &conn,
+                    &card,
+                    Some((&entry, at(NOW))),
+                    &fields("x"),
+                    a(NOW + 1)
+                )
+                .unwrap_err()
             ),
             "journalEntryGone"
         );
         assert_eq!(
-            msg_of(delete_review(&conn, &card, (&theirs, NOW), a(NOW + 1)).unwrap_err()),
+            msg_of(delete_review(&conn, &card, (&theirs, at(NOW)), a(NOW + 1)).unwrap_err()),
             "reviewGone"
         );
         // Account b's review doesn't block a's own, which is written for a.

@@ -145,13 +145,13 @@ export const commands = {
 	deleteCollection: (id: number) => __TAURI_INVOKE<null>("delete_collection", { id }),
 	setInCollection: (key: string, id: number, on: boolean) => __TAURI_INVOKE<null>("set_in_collection", { key, id, on }),
 	journal: (key: string) => __TAURI_INVOKE<JournalView>("journal", { key }),
-	/**  A new entry when `id` is null, else an edit of that entry as the editor showed it (`seen`, its `editedAt`). */
-	saveJournalEntry: (key: string, id: string | null, seen: number | null, fields: EntryFields) => __TAURI_INVOKE<JournalView>("save_journal_entry", { key, id, seen, fields }),
-	/**  Deletes the entry as the tab showed it (`seen`, its `editedAt`). */
-	deleteJournalEntry: (key: string, id: string, seen: number) => __TAURI_INVOKE<JournalView>("delete_journal_entry", { key, id, seen }),
+	/**  A new entry when `id` is null, else an edit of that entry as the editor showed it (`seen`). */
+	saveJournalEntry: (key: string, id: string | null, seen: Seen | null, fields: EntryFields) => __TAURI_INVOKE<JournalView>("save_journal_entry", { key, id, seen, fields }),
+	/**  Deletes the entry as the tab showed it (`seen`). */
+	deleteJournalEntry: (key: string, id: string, seen: Seen) => __TAURI_INVOKE<JournalView>("delete_journal_entry", { key, id, seen }),
 	/**  A new review when `id` is null, else an edit of the card's review as the editor showed it (`seen`). */
-	saveReview: (key: string, id: string | null, seen: number | null, fields: ReviewFields) => __TAURI_INVOKE<JournalView>("save_review", { key, id, seen, fields }),
-	deleteReview: (key: string, id: string, seen: number) => __TAURI_INVOKE<JournalView>("delete_review", { key, id, seen }),
+	saveReview: (key: string, id: string | null, seen: Seen | null, fields: ReviewFields) => __TAURI_INVOKE<JournalView>("save_review", { key, id, seen, fields }),
+	deleteReview: (key: string, id: string, seen: Seen) => __TAURI_INVOKE<JournalView>("delete_review", { key, id, seen }),
 	/**
 	 *  Settles a conflict on the card's entry (or, with `review`, its review) `id` by keeping one side, as the panel
 	 *  showed it (`theirs`, Game Journal's revision; null when it is gone there).
@@ -594,6 +594,8 @@ export type JournalEntry = {
 	/**  Deleted on this PC; shown only while in conflict. */
 	deleted: boolean,
 	conflict: SyncConflict | null,
+	/**  Game Journal's revision of it, none until acknowledged; with `edited_at`, the version an edit is checked against. */
+	revision: number | null,
 };
 
 /**  A card's Journal tab. */
@@ -775,6 +777,8 @@ export type Review = {
 	/**  Deleted on this PC; shown only while in conflict. */
 	deleted: boolean,
 	conflict: SyncConflict | null,
+	/**  Game Journal's revision of it, none until acknowledged; with `edited_at`, the version an edit is checked against. */
+	revision: number | null,
 };
 
 export type ReviewFields = {
@@ -814,6 +818,12 @@ export type SavesView = {
 export type Section = {
 	group: string,
 	count: number,
+};
+
+/**  The version of an entry or review the owner saw: a local edit changes `edited_at`, a pulled one `revision`. */
+export type Seen = {
+	editedAt: number,
+	revision: number | null,
 };
 
 export type SettingsView = {

@@ -163,11 +163,17 @@ fn w(now_ms: i64) -> journal::Writer<'static> {
 }
 
 /// When the row was last edited, as the UI showed it.
-fn seen(conn: &Connection, id: &str) -> i64 {
+fn seen(conn: &Connection, id: &str) -> journal::Seen {
     conn.query_row(
-        "SELECT edited_at FROM journal_entries WHERE id = ?1 UNION SELECT edited_at FROM reviews WHERE id = ?1",
+        "SELECT edited_at, revision FROM journal_entries WHERE id = ?1
+        UNION SELECT edited_at, revision FROM reviews WHERE id = ?1",
         [id],
-        |r| r.get(0),
+        |r| {
+            Ok(journal::Seen {
+                edited_at: r.get(0)?,
+                revision: r.get(1)?,
+            })
+        },
     )
     .unwrap()
 }

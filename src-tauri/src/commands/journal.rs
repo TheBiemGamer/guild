@@ -8,7 +8,7 @@ use tauri::{AppHandle, Manager};
 
 use super::lists::copy_keys;
 use super::{AppState, Res, blocking, open_db};
-use crate::cache::journal::{self, EntryFields, JournalView, ReviewFields, Writer};
+use crate::cache::journal::{self, EntryFields, JournalView, ReviewFields, Seen, Writer};
 use crate::gamejournal::writing::{self, KeepSide, Kind};
 use crate::library::Error;
 use crate::msg::Msg;
@@ -55,31 +55,39 @@ pub async fn journal(app: AppHandle, key: String) -> Res<JournalView> {
     .await
 }
 
-/// A new entry when `id` is null, else an edit of that entry as the editor showed it (`seen`, its `editedAt`).
+/// A new entry when `id` is null, else an edit of that entry as the editor showed it (`seen`).
 #[tauri::command]
 #[specta::specta]
 pub async fn save_journal_entry(
     app: AppHandle,
     key: String,
     id: Option<String>,
-    seen: Option<i64>,
+    seen: Option<Seen>,
     fields: EntryFields,
 ) -> Res<JournalView> {
     on_card(app, key, move |conn, keys, w| {
-        let edit = id.as_deref().map(|id| (id, seen.unwrap_or_default()));
+        let edit = id.as_deref().map(|id| {
+            (
+                id,
+                seen.unwrap_or(Seen {
+                    edited_at: 0,
+                    revision: None,
+                }),
+            )
+        });
         journal::save_entry(conn, keys, edit, &fields, w).map(drop)
     })
     .await
 }
 
-/// Deletes the entry as the tab showed it (`seen`, its `editedAt`).
+/// Deletes the entry as the tab showed it (`seen`).
 #[tauri::command]
 #[specta::specta]
 pub async fn delete_journal_entry(
     app: AppHandle,
     key: String,
     id: String,
-    seen: i64,
+    seen: Seen,
 ) -> Res<JournalView> {
     on_card(app, key, move |conn, keys, w| {
         journal::delete_entry(conn, keys, (&id, seen), w)
@@ -94,11 +102,19 @@ pub async fn save_review(
     app: AppHandle,
     key: String,
     id: Option<String>,
-    seen: Option<i64>,
+    seen: Option<Seen>,
     fields: ReviewFields,
 ) -> Res<JournalView> {
     on_card(app, key, move |conn, keys, w| {
-        let edit = id.as_deref().map(|id| (id, seen.unwrap_or_default()));
+        let edit = id.as_deref().map(|id| {
+            (
+                id,
+                seen.unwrap_or(Seen {
+                    edited_at: 0,
+                    revision: None,
+                }),
+            )
+        });
         journal::save_review(conn, keys, edit, &fields, w).map(drop)
     })
     .await
@@ -106,7 +122,12 @@ pub async fn save_review(
 
 #[tauri::command]
 #[specta::specta]
-pub async fn delete_review(app: AppHandle, key: String, id: String, seen: i64) -> Res<JournalView> {
+pub async fn delete_review(
+    app: AppHandle,
+    key: String,
+    id: String,
+    seen: Seen,
+) -> Res<JournalView> {
     on_card(app, key, move |conn, keys, w| {
         journal::delete_review(conn, keys, (&id, seen), w)
     })

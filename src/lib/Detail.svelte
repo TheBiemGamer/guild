@@ -41,7 +41,7 @@
 
 <script lang="ts">
   import { DropdownMenu, Tabs } from 'bits-ui'
-  import { onMount, tick } from 'svelte'
+  import { onMount, tick, untrack } from 'svelte'
   import * as api from './api'
   import type { ActOptions } from './api'
   import {
@@ -87,6 +87,7 @@
     ontint,
     onedit,
     conflict = null,
+    settingsOpen = false,
   }: {
     gameKey: string
     /** Copy keys, as `poll` reports them. */
@@ -112,6 +113,8 @@
     onedit: (key: string) => void
     /** A Play from a card stopped at this cloud save conflict (`key`: the copy played); the hero asks. */
     conflict?: { key: string; conflict: Conflict } | null
+    /** Settings is open; closing it may have changed the Game Journal account, whose writing the Journal tab shows. */
+    settingsOpen?: boolean
   } = $props()
 
   // undefined: still loading. null: the answer is "none".
@@ -225,6 +228,19 @@
     return () => {
       alive = false
     }
+  })
+
+  let settingsWasOpen = false
+  $effect(() => {
+    const open = settingsOpen
+    if (settingsWasOpen && !open) {
+      const key = untrack(() => gameKey)
+      commands.journal(key).then(
+        (j) => key === gameKey && (journal = j),
+        (e) => key === gameKey && (journalFailed = api.message(e)),
+      )
+    }
+    settingsWasOpen = open
   })
 
   // After the reset above, so a conflict that opened this page survives it.
