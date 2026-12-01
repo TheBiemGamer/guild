@@ -542,6 +542,15 @@ impl<S: CredentialStore> Session<S> {
         ))
     }
 
+    /// The account logged in, as sync state names it; none when logged out or not yet known. Reads the keyring only
+    /// while a profile is stored.
+    pub fn active_scope(&self) -> Option<String> {
+        if self.known_logged_out() {
+            return None;
+        }
+        self.scope(&self.credential().ok()??)
+    }
+
     /// When a sync last completed for this log-in.
     pub fn statuses_synced(&self, credential: &Credential) -> Option<i64> {
         let scope = self.scope(credential)?;
@@ -699,27 +708,33 @@ impl<S: CredentialStore> Session<S> {
                     .run(move |s| {
                         s.apply(p.generation, |tx| {
                             let (due, blocked) = due(&s.statuses, tx, &p)?;
-                            if !due.is_empty()
-                                || blocked > 0
-                                || (writing && writing::waiting(tx, &p.scope)?)
-                            {
-                                return Ok(false);
+                            let (send, settle) = match writing {
+                                true => writing::waiting(tx, &p.scope)?,
+                                false => (false, false),
+                            };
+                            if !due.is_empty() || blocked > 0 || send {
+                                return Ok(Some(false));
+                            }
+                            // A conflict waits for the owner, not for another pass.
+                            if settle {
+                                return Ok(None);
                             }
                             let mut f = feed(tx, &p.scope)?;
                             f.synced = Some(now);
-                            save_feed(tx, &f).map(|()| true)
+                            save_feed(tx, &f).map(|()| Some(true))
                         })
                     })
                     .await;
                 match saved {
-                    Ok(true) => {
+                    Ok(None) => {}
+                    Ok(Some(true)) => {
                         *self
                             .statuses
                             .synced
                             .lock()
                             .unwrap_or_else(|e| e.into_inner()) = Some((generation, now));
                     }
-                    Ok(false) => self.wake_sync(),
+                    Ok(Some(false)) => self.wake_sync(),
                     Err(stop) => self.stopped_sync(generation, stop).await,
                 }
             }

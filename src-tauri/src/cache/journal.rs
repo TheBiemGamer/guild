@@ -90,12 +90,25 @@ pub struct SyncConflict {
     pub theirs: Option<Theirs>,
     /// When Game Journal's version was edited or deleted, in unix ms; unknown once it is gone for good.
     pub edited_at: Option<i64>,
+    /// Game Journal's revision; none once it is gone for good. Keeping a side names it, so a newer one isn't decided
+    /// unseen.
+    pub revision: Option<i64>,
 }
 
+/// Game Journal's version of an entry or review; the other kind's fields are none.
 #[derive(Debug, Clone, PartialEq, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
 pub struct Theirs {
     pub title: Option<String>,
     pub body: String,
+    pub visibility: Visibility,
+    pub played_at: Option<i64>,
+    pub duration_minutes: Option<i64>,
+    pub mood: Option<String>,
+    pub spoiler_level: Option<SpoilerLevel>,
+    pub rating: Option<f64>,
+    pub contains_spoilers: Option<bool>,
+    pub status: Option<ReviewStatus>,
 }
 
 #[derive(Debug, Clone, Deserialize, specta::Type)]
@@ -245,34 +258,50 @@ fn marks(n: usize) -> String {
     vec!["?"; n].join(", ")
 }
 
-/// A live (not deleted) row's key and revision.
+/// A live (not deleted) row's key and when it was last edited, if the writer may reach it.
 fn live(
     conn: &Connection,
     table: &'static str,
     id: &str,
-) -> rusqlite::Result<Option<(String, Option<i64>)>> {
+    scope: Option<&str>,
+) -> rusqlite::Result<Option<(String, i64)>> {
     conn.query_row(
-        &format!("SELECT key, revision FROM {table} WHERE id = ?1 AND deleted_at IS NULL"),
-        [id],
+        &format!(
+            "SELECT key, edited_at FROM {table} WHERE id = ?1 AND deleted_at IS NULL AND {}",
+            reachable(2)
+        ),
+        params![id, scope],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
     .optional()
 }
 
 /// A row Game Journal has never seen (never acknowledged, never sent, no conflict) goes at once; others keep a
-/// tombstone until sync sends the delete.
-fn delete(conn: &Connection, table: &'static str, id: &str, now_ms: i64) -> rusqlite::Result<()> {
+/// tombstone until sync sends the delete. Refused when the row changed since the owner saw it (`seen`).
+fn delete(
+    conn: &Connection,
+    table: &'static str,
+    id: &str,
+    seen: i64,
+    now_ms: i64,
+) -> Result<(), Error> {
     let gone = conn.execute(
         &format!(
-            "DELETE FROM {table} WHERE id = ?1 AND revision IS NULL AND sent IS NULL AND conflict IS NULL"
+            "DELETE FROM {table}
+            WHERE id = ?1 AND edited_at = ?2 AND revision IS NULL AND sent IS NULL AND conflict IS NULL"
         ),
-        [id],
+        params![id, seen],
     )?;
     if gone == 0 {
-        conn.execute(
-            &format!("UPDATE {table} SET deleted_at = ?2, edited_at = ?2, dirty = 1 WHERE id = ?1"),
-            params![id, now_ms],
+        let marked = conn.execute(
+            &format!(
+                "UPDATE {table} SET deleted_at = ?3, edited_at = ?3, dirty = 1 WHERE id = ?1 AND edited_at = ?2"
+            ),
+            params![id, seen, now_ms],
         )?;
+        if marked == 0 {
+            return Err(msg!(changedBeforeDelete).into());
+        }
     }
     Ok(())
 }
@@ -285,23 +314,57 @@ pub(crate) fn ms(iso: &str) -> Option<i64> {
 /// The `conflict` column: Game Journal's record, or JSON `null` once it is gone there for good.
 fn conflict(json: Option<String>) -> Option<SyncConflict> {
     let theirs: Option<Record> = serde_json::from_str(&json?).ok()?;
+    let lower = |s: &str| s.to_ascii_lowercase();
     Some(match theirs {
         Some(r) if r.deleted_at.is_none() => SyncConflict {
             edited_at: ms(&r.edited_at),
+            revision: Some(r.revision),
             theirs: Some(Theirs {
+                played_at: played_day(r.played_at.as_deref()),
+                visibility: Visibility::parse(&lower(&r.visibility)),
+                spoiler_level: r
+                    .spoiler_level
+                    .as_deref()
+                    .map(|l| SpoilerLevel::parse(&lower(l))),
+                status: r.status.as_deref().map(|l| ReviewStatus::parse(&lower(l))),
                 title: r.title,
                 body: r.body,
+                duration_minutes: r.duration_minutes,
+                mood: r.mood,
+                rating: r.rating,
+                contains_spoilers: r.contains_spoilers,
             }),
         },
         Some(r) => SyncConflict {
             edited_at: r.deleted_at.as_deref().and_then(ms),
+            revision: Some(r.revision),
             theirs: None,
         },
         None => SyncConflict {
             edited_at: None,
+            revision: None,
             theirs: None,
         },
     })
+}
+
+/// A played date from Game Journal as its UTC day, in unix seconds.
+fn played_day(iso: Option<&str>) -> Option<i64> {
+    let s = ms(iso?)?.div_euclid(1000);
+    Some(s - s.rem_euclid(DAY))
+}
+
+/// Who writes, and when: the account signed in (`None` when signed out). Signed in, rows another account synced are
+/// out of reach.
+#[derive(Clone, Copy, Debug)]
+pub struct Writer<'a> {
+    pub scope: Option<&'a str>,
+    pub now_ms: i64,
+}
+
+/// The SQL that keeps rows of the account in `?{n}` and unsynced ones; every row when it is NULL.
+fn reachable(n: usize) -> String {
+    format!("(?{n} IS NULL OR scope IS NULL OR scope = ?{n})")
 }
 
 fn entry_row(r: &Row) -> rusqlite::Result<JournalEntry> {
@@ -386,11 +449,7 @@ pub(crate) fn store_entry(
     else {
         return Err(Error::Msg(msg!(gameJournalBadAnswer)));
     };
-    let played = r
-        .played_at
-        .as_deref()
-        .and_then(ms)
-        .map(|p| p.div_euclid(1000) - p.div_euclid(1000).rem_euclid(DAY));
+    let played = played_day(r.played_at.as_deref());
     let lower = |s: Option<&str>| s.unwrap_or_default().to_ascii_lowercase();
     conn.execute(
         "INSERT INTO journal_entries (id, key, title, body, played_at, duration_minutes, mood, spoiler_level,
@@ -461,26 +520,34 @@ pub(crate) fn store_review(
     Ok(())
 }
 
-/// The Journal tab of the card with these copy keys, its target key first.
-pub fn view(conn: &Connection, keys: &[String]) -> Result<JournalView, Error> {
+/// The Journal tab of the card with these copy keys, its target key first, as the account `scope` sees it (every row
+/// when signed out).
+pub fn view(conn: &Connection, keys: &[String], scope: Option<&str>) -> Result<JournalView, Error> {
+    let args = || {
+        let mut args: Vec<Option<&str>> = keys.iter().map(|k| Some(k.as_str())).collect();
+        args.push(scope);
+        params_from_iter(args)
+    };
+    let filter = reachable(keys.len() + 1);
     let entries = conn
         .prepare(&format!(
             "SELECT {ENTRY_COLUMNS}
-            FROM journal_entries WHERE (deleted_at IS NULL OR conflict IS NOT NULL) AND key IN ({})
+            FROM journal_entries WHERE (deleted_at IS NULL OR conflict IS NOT NULL) AND key IN ({}) AND {filter}
             ORDER BY coalesce(played_at, written_at / 1000 - (written_at / 1000) % 86400) DESC, written_at DESC",
             marks(keys.len())
         ))?
-        .query_map(params_from_iter(keys), entry_row)?
+        .query_map(args(), entry_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut review = None;
     let mut others = Vec::new();
     let rows = conn
         .prepare(&format!(
             "SELECT {REVIEW_COLUMNS}
-            FROM reviews WHERE (deleted_at IS NULL OR conflict IS NOT NULL) AND key IN ({}) ORDER BY edited_at DESC",
+            FROM reviews WHERE (deleted_at IS NULL OR conflict IS NOT NULL) AND key IN ({}) AND {filter}
+            ORDER BY edited_at DESC",
             marks(keys.len())
         ))?
-        .query_map(params_from_iter(keys), review_row)?
+        .query_map(args(), review_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (key, r) in rows {
         if review.is_none() && keys.first() == Some(&key) {
@@ -496,22 +563,24 @@ pub fn view(conn: &Connection, keys: &[String]) -> Result<JournalView, Error> {
     })
 }
 
-/// Writes a new entry on the target key (`keys[0]`), or edits entry `id` of this card. Returns its id.
+/// Writes a new entry on the target key (`keys[0]`), or edits entry `id` of this card as it was when last edited at
+/// `seen` (refused when it changed since). Returns its id.
 pub fn save_entry(
     conn: &Connection,
     keys: &[String],
-    id: Option<&str>,
+    edit: Option<(&str, i64)>,
     fields: &EntryFields,
-    now_ms: i64,
+    w: Writer,
 ) -> Result<String, Error> {
+    let now_ms = w.now_ms;
     let e = check_entry(fields, now_ms.div_euclid(1000))?;
     let (spoiler, visibility) = (fields.spoiler_level.as_str(), fields.visibility.as_str());
-    let Some(id) = id else {
+    let Some((id, seen)) = edit else {
         let id = new_id(conn)?;
         conn.execute(
             "INSERT INTO journal_entries (id, key, title, body, played_at, duration_minutes, mood, spoiler_level,
-                visibility, written_at, edited_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                visibility, written_at, edited_at, scope)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)",
             params![
                 id,
                 keys[0],
@@ -522,19 +591,20 @@ pub fn save_entry(
                 e.mood,
                 spoiler,
                 visibility,
-                now_ms
+                now_ms,
+                w.scope
             ],
         )?;
         return Ok(id);
     };
-    match live(conn, "journal_entries", id)? {
+    match live(conn, "journal_entries", id, w.scope)? {
         Some((key, _)) if keys.contains(&key) => {}
         _ => return Err(msg!(journalEntryGone).into()),
     }
-    conn.execute(
+    let changed = conn.execute(
         "UPDATE journal_entries SET title = ?2, body = ?3, played_at = ?4, duration_minutes = ?5, mood = ?6,
-            spoiler_level = ?7, visibility = ?8, edited_at = ?9, dirty = 1
-        WHERE id = ?1",
+            spoiler_level = ?7, visibility = ?8, edited_at = ?9, dirty = 1, scope = coalesce(scope, ?11)
+        WHERE id = ?1 AND edited_at = ?10",
         params![
             id,
             e.title,
@@ -544,42 +614,55 @@ pub fn save_entry(
             e.mood,
             spoiler,
             visibility,
-            now_ms
+            now_ms,
+            seen,
+            w.scope
         ],
     )?;
+    if changed == 0 {
+        return Err(msg!(editedMeanwhile).into());
+    }
     Ok(id.to_owned())
 }
 
+/// Deletes entry `id` of this card as it was when last edited at `seen`.
 pub fn delete_entry(
     conn: &Connection,
     keys: &[String],
-    id: &str,
-    now_ms: i64,
+    (id, seen): (&str, i64),
+    w: Writer,
 ) -> Result<(), Error> {
-    match live(conn, "journal_entries", id)? {
-        Some((key, _)) if keys.contains(&key) => Ok(delete(conn, "journal_entries", id, now_ms)?),
+    match live(conn, "journal_entries", id, w.scope)? {
+        Some((key, _)) if keys.contains(&key) => {
+            delete(conn, "journal_entries", id, seen, w.now_ms)
+        }
         _ => Err(msg!(journalEntryGone).into()),
     }
 }
 
-/// Writes the card's review on its target key (`keys[0]`): a new one when `id` is none, else an edit of review `id`.
-/// Only one live review per target key: a second new one is refused.
+/// Writes the card's review on its target key (`keys[0]`): a new one when `edit` is none, else an edit of review `id`
+/// as it was when last edited at `seen`. Only one live review per target key in the writer's reach: a second new one
+/// is refused.
 pub fn save_review(
     conn: &Connection,
     keys: &[String],
-    id: Option<&str>,
+    edit: Option<(&str, i64)>,
     fields: &ReviewFields,
-    now_ms: i64,
+    w: Writer,
 ) -> Result<String, Error> {
+    let now_ms = w.now_ms;
     let title = title(fields.title.as_deref())?;
     let body = body(&fields.body, REVIEW_BODY_MAX)?;
     let rating = rating(fields.rating)?;
     let (visibility, status) = (fields.visibility.as_str(), fields.status.as_str());
-    let Some(id) = id else {
+    let Some((id, seen)) = edit else {
         let taken: Option<String> = conn
             .query_row(
-                "SELECT id FROM reviews WHERE key = ?1 AND deleted_at IS NULL",
-                [&keys[0]],
+                &format!(
+                    "SELECT id FROM reviews WHERE key = ?1 AND deleted_at IS NULL AND {}",
+                    reachable(2)
+                ),
+                params![&keys[0], w.scope],
                 |r| r.get(0),
             )
             .optional()?;
@@ -590,8 +673,8 @@ pub fn save_review(
         let published = (fields.status == ReviewStatus::Published).then_some(now_ms);
         conn.execute(
             "INSERT INTO reviews (id, key, title, body, rating, contains_spoilers, visibility, status, published_at,
-                edited_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                edited_at, scope)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 id,
                 keys[0],
@@ -602,20 +685,21 @@ pub fn save_review(
                 visibility,
                 status,
                 published,
-                now_ms
+                now_ms,
+                w.scope
             ],
         )?;
         return Ok(id);
     };
-    match live(conn, "reviews", id)? {
+    match live(conn, "reviews", id, w.scope)? {
         Some((key, _)) if key == keys[0] => {}
         _ => return Err(msg!(reviewGone).into()),
     }
-    conn.execute(
+    let changed = conn.execute(
         "UPDATE reviews SET title = ?2, body = ?3, rating = ?4, contains_spoilers = ?5, visibility = ?6,
             status = ?7, published_at = CASE WHEN ?7 = 'published' THEN coalesce(published_at, ?8) END,
-            edited_at = ?8, dirty = 1
-        WHERE id = ?1",
+            edited_at = ?8, dirty = 1, scope = coalesce(scope, ?10)
+        WHERE id = ?1 AND edited_at = ?9",
         params![
             id,
             title,
@@ -624,21 +708,26 @@ pub fn save_review(
             fields.contains_spoilers,
             visibility,
             status,
-            now_ms
+            now_ms,
+            seen,
+            w.scope
         ],
     )?;
+    if changed == 0 {
+        return Err(msg!(editedMeanwhile).into());
+    }
     Ok(id.to_owned())
 }
 
-/// Deletes the card's own review; the read-only ones on its other keys can't be.
+/// Deletes the card's own review as it was when last edited at `seen`; the read-only ones on its other keys can't be.
 pub fn delete_review(
     conn: &Connection,
     keys: &[String],
-    id: &str,
-    now_ms: i64,
+    (id, seen): (&str, i64),
+    w: Writer,
 ) -> Result<(), Error> {
-    match live(conn, "reviews", id)? {
-        Some((key, _)) if key == keys[0] => Ok(delete(conn, "reviews", id, now_ms)?),
+    match live(conn, "reviews", id, w.scope)? {
+        Some((key, _)) if key == keys[0] => delete(conn, "reviews", id, seen, w.now_ms),
         _ => Err(msg!(reviewGone).into()),
     }
 }
@@ -682,6 +771,23 @@ mod tests {
         }
     }
 
+    fn w(now_ms: i64) -> Writer<'static> {
+        Writer {
+            scope: None,
+            now_ms,
+        }
+    }
+
+    /// When the row was last edited, as the UI showed it.
+    fn seen(conn: &Connection, id: &str) -> i64 {
+        conn.query_row(
+            "SELECT edited_at FROM journal_entries WHERE id = ?1 UNION SELECT edited_at FROM reviews WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    }
+
     fn msg_of(e: Error) -> String {
         Msg::from(e).code
     }
@@ -719,8 +825,8 @@ mod tests {
             spoiler_level: SpoilerLevel::Minor,
             visibility: Visibility::Private,
         };
-        let id = save_entry(&conn, &card, None, &f, NOW).unwrap();
-        let v = view(&conn, &card).unwrap();
+        let id = save_entry(&conn, &card, None, &f, w(NOW)).unwrap();
+        let v = view(&conn, &card, None).unwrap();
         assert_eq!(v.entries.len(), 1);
         let e = &v.entries[0];
         assert_eq!(e.id, id);
@@ -735,18 +841,31 @@ mod tests {
 
         f.title = Some("   ".into());
         f.mood = None;
-        save_entry(&conn, &card, Some(&id), &f, NOW + 5).unwrap();
-        let e = &view(&conn, &card).unwrap().entries[0];
+        save_entry(&conn, &card, Some((&id, seen(&conn, &id))), &f, w(NOW + 5)).unwrap();
+        let e = &view(&conn, &card, None).unwrap().entries[0];
         assert_eq!((e.title.as_deref(), e.mood.as_deref()), (None, None));
         assert_eq!((e.written_at, e.edited_at), (NOW, NOW + 5));
 
         // Found through any of the card's keys, also after the card split.
-        assert_eq!(view(&conn, &keys(&["steam-1"])).unwrap().entries.len(), 1);
-        assert!(view(&conn, &keys(&["epic-A"])).unwrap().entries.is_empty());
+        assert_eq!(
+            view(&conn, &keys(&["steam-1"]), None)
+                .unwrap()
+                .entries
+                .len(),
+            1
+        );
+        assert!(
+            view(&conn, &keys(&["epic-A"]), None)
+                .unwrap()
+                .entries
+                .is_empty()
+        );
         // An entry of another card can't be edited from this one.
         let other = keys(&["gog-9"]);
         assert_eq!(
-            msg_of(save_entry(&conn, &other, Some(&id), &f, NOW).unwrap_err()),
+            msg_of(
+                save_entry(&conn, &other, Some((&id, seen(&conn, &id))), &f, w(NOW)).unwrap_err()
+            ),
             "journalEntryGone"
         );
     }
@@ -755,11 +874,18 @@ mod tests {
     fn an_entry_on_another_key_of_the_card_counts() {
         let (_tmp, conn) = db();
         // Written while the Epic copy was its own card; the card has since merged with Steam.
-        let id = save_entry(&conn, &keys(&["epic-A"]), None, &fields("before"), NOW).unwrap();
+        let id = save_entry(&conn, &keys(&["epic-A"]), None, &fields("before"), w(NOW)).unwrap();
         let card = keys(&["steam-1", "epic-A"]);
-        assert_eq!(view(&conn, &card).unwrap().entries[0].id, id);
-        save_entry(&conn, &card, Some(&id), &fields("after"), NOW + 1).unwrap();
-        assert_eq!(view(&conn, &card).unwrap().entries[0].body, "after");
+        assert_eq!(view(&conn, &card, None).unwrap().entries[0].id, id);
+        save_entry(
+            &conn,
+            &card,
+            Some((&id, seen(&conn, &id))),
+            &fields("after"),
+            w(NOW + 1),
+        )
+        .unwrap();
+        assert_eq!(view(&conn, &card, None).unwrap().entries[0].body, "after");
     }
 
     #[test]
@@ -770,20 +896,20 @@ mod tests {
             played_at: Some(EARLIEST + day * DAY),
             ..fields(&format!("day {day}"))
         };
-        save_entry(&conn, &card, None, &at(10), NOW).unwrap();
-        save_entry(&conn, &card, None, &at(30), NOW + 1).unwrap();
-        save_entry(&conn, &card, None, &at(20), NOW + 2).unwrap();
-        save_entry(&conn, &card, None, &at(30), NOW + 3).unwrap();
+        save_entry(&conn, &card, None, &at(10), w(NOW)).unwrap();
+        save_entry(&conn, &card, None, &at(30), w(NOW + 1)).unwrap();
+        save_entry(&conn, &card, None, &at(20), w(NOW + 2)).unwrap();
+        save_entry(&conn, &card, None, &at(30), w(NOW + 3)).unwrap();
         // No day played: the day it was written, which is later than all of the above.
-        save_entry(&conn, &card, None, &fields("undated"), NOW + 4).unwrap();
-        let bodies: Vec<String> = view(&conn, &card)
+        save_entry(&conn, &card, None, &fields("undated"), w(NOW + 4)).unwrap();
+        let bodies: Vec<String> = view(&conn, &card, None)
             .unwrap()
             .entries
             .into_iter()
             .map(|e| e.body)
             .collect();
         assert_eq!(bodies, ["undated", "day 30", "day 30", "day 20", "day 10"]);
-        let written: Vec<i64> = view(&conn, &card).unwrap().entries[1..3]
+        let written: Vec<i64> = view(&conn, &card, None).unwrap().entries[1..3]
             .iter()
             .map(|e| e.written_at)
             .collect();
@@ -794,16 +920,16 @@ mod tests {
     fn deleting_keeps_a_tombstone_only_once_synced() {
         let (_tmp, conn) = db();
         let card = keys(&["steam-1"]);
-        let local = save_entry(&conn, &card, None, &fields("never sent"), NOW).unwrap();
-        let synced = save_entry(&conn, &card, None, &fields("sent"), NOW).unwrap();
+        let local = save_entry(&conn, &card, None, &fields("never sent"), w(NOW)).unwrap();
+        let synced = save_entry(&conn, &card, None, &fields("sent"), w(NOW)).unwrap();
         conn.execute(
             "UPDATE journal_entries SET revision = 3, dirty = 0 WHERE id = ?1",
             [&synced],
         )
         .unwrap();
-        delete_entry(&conn, &card, &local, NOW + 1).unwrap();
-        delete_entry(&conn, &card, &synced, NOW + 2).unwrap();
-        assert!(view(&conn, &card).unwrap().entries.is_empty());
+        delete_entry(&conn, &card, (&local, seen(&conn, &local)), w(NOW + 1)).unwrap();
+        delete_entry(&conn, &card, (&synced, seen(&conn, &synced)), w(NOW + 2)).unwrap();
+        assert!(view(&conn, &card, None).unwrap().entries.is_empty());
         assert_eq!(rows(&conn, "journal_entries"), 1);
         let tomb: (String, i64, i64, i64) = conn
             .query_row(
@@ -815,11 +941,23 @@ mod tests {
         assert_eq!(tomb, (synced.clone(), NOW + 2, NOW + 2, 1));
         // A tombstone can be neither edited nor deleted again.
         assert_eq!(
-            msg_of(delete_entry(&conn, &card, &synced, NOW + 3).unwrap_err()),
+            msg_of(
+                delete_entry(&conn, &card, (&synced, seen(&conn, &synced)), w(NOW + 3))
+                    .unwrap_err()
+            ),
             "journalEntryGone"
         );
         assert_eq!(
-            msg_of(save_entry(&conn, &card, Some(&synced), &fields("x"), NOW + 3).unwrap_err()),
+            msg_of(
+                save_entry(
+                    &conn,
+                    &card,
+                    Some((&synced, seen(&conn, &synced))),
+                    &fields("x"),
+                    w(NOW + 3)
+                )
+                .unwrap_err()
+            ),
             "journalEntryGone"
         );
     }
@@ -828,9 +966,9 @@ mod tests {
     fn one_review_per_card_and_the_others_are_read_only() {
         let (_tmp, conn) = db();
         // A review on the GOG copy from before it merged with Steam.
-        let old = save_review(&conn, &keys(&["gog-9"]), None, &review("gog"), NOW).unwrap();
+        let old = save_review(&conn, &keys(&["gog-9"]), None, &review("gog"), w(NOW)).unwrap();
         let card = keys(&["steam-1", "gog-9"]);
-        let v = view(&conn, &card).unwrap();
+        let v = view(&conn, &card, None).unwrap();
         assert!(v.review.is_none());
         assert_eq!(v.others[0].id, old);
 
@@ -840,8 +978,8 @@ mod tests {
             status: ReviewStatus::Published,
             ..review("steam")
         };
-        let id = save_review(&conn, &card, None, &f, NOW + 1).unwrap();
-        let v = view(&conn, &card).unwrap();
+        let id = save_review(&conn, &card, None, &f, w(NOW + 1)).unwrap();
+        let v = view(&conn, &card, None).unwrap();
         let r = v.review.unwrap();
         assert_eq!(
             (r.id.as_str(), r.rating, r.published_at),
@@ -849,51 +987,67 @@ mod tests {
         );
         assert_eq!(v.others.len(), 1);
         assert_eq!(
-            msg_of(save_review(&conn, &card, None, &f, NOW + 2).unwrap_err()),
+            msg_of(save_review(&conn, &card, None, &f, w(NOW + 2)).unwrap_err()),
             "reviewExists"
         );
         // The other key's review can't be edited or deleted from this card.
         assert_eq!(
-            msg_of(save_review(&conn, &card, Some(&old), &f, NOW + 2).unwrap_err()),
+            msg_of(
+                save_review(
+                    &conn,
+                    &card,
+                    Some((&old, seen(&conn, &old))),
+                    &f,
+                    w(NOW + 2)
+                )
+                .unwrap_err()
+            ),
             "reviewGone"
         );
         assert_eq!(
-            msg_of(delete_review(&conn, &card, &old, NOW + 2).unwrap_err()),
+            msg_of(delete_review(&conn, &card, (&old, seen(&conn, &old)), w(NOW + 2)).unwrap_err()),
             "reviewGone"
         );
 
         // Publishing again keeps the first publish time; a draft has none.
         f.body = "edited".into();
-        save_review(&conn, &card, Some(&id), &f, NOW + 3).unwrap();
+        save_review(&conn, &card, Some((&id, seen(&conn, &id))), &f, w(NOW + 3)).unwrap();
         assert_eq!(
-            view(&conn, &card).unwrap().review.unwrap().published_at,
+            view(&conn, &card, None)
+                .unwrap()
+                .review
+                .unwrap()
+                .published_at,
             Some(NOW + 1)
         );
         f.status = ReviewStatus::Draft;
         f.rating = None;
-        save_review(&conn, &card, Some(&id), &f, NOW + 4).unwrap();
-        let r = view(&conn, &card).unwrap().review.unwrap();
+        save_review(&conn, &card, Some((&id, seen(&conn, &id))), &f, w(NOW + 4)).unwrap();
+        let r = view(&conn, &card, None).unwrap().review.unwrap();
         assert_eq!(
             (r.published_at, r.rating, r.edited_at),
             (None, None, NOW + 4)
         );
 
         // Once deleted, a new one can be written.
-        delete_review(&conn, &card, &id, NOW + 5).unwrap();
-        assert!(view(&conn, &card).unwrap().review.is_none());
-        save_review(&conn, &card, None, &review("again"), NOW + 6).unwrap();
-        assert_eq!(view(&conn, &card).unwrap().review.unwrap().body, "again");
+        delete_review(&conn, &card, (&id, seen(&conn, &id)), w(NOW + 5)).unwrap();
+        assert!(view(&conn, &card, None).unwrap().review.is_none());
+        save_review(&conn, &card, None, &review("again"), w(NOW + 6)).unwrap();
+        assert_eq!(
+            view(&conn, &card, None).unwrap().review.unwrap().body,
+            "again"
+        );
     }
 
     #[test]
     fn a_synced_review_keeps_a_tombstone() {
         let (_tmp, conn) = db();
         let card = keys(&["custom-1"]);
-        let id = save_review(&conn, &card, None, &review("x"), NOW).unwrap();
+        let id = save_review(&conn, &card, None, &review("x"), w(NOW)).unwrap();
         conn.execute("UPDATE reviews SET revision = 1, dirty = 0", [])
             .unwrap();
-        delete_review(&conn, &card, &id, NOW + 1).unwrap();
-        assert!(view(&conn, &card).unwrap().review.is_none());
+        delete_review(&conn, &card, (&id, seen(&conn, &id)), w(NOW + 1)).unwrap();
+        assert!(view(&conn, &card, None).unwrap().review.is_none());
         let dirty: i64 = conn
             .query_row(
                 "SELECT dirty FROM reviews WHERE deleted_at = ?1",
@@ -951,7 +1105,7 @@ mod tests {
         ];
         for (f, code) in bad {
             assert_eq!(
-                msg_of(save_entry(&conn, &card, None, &f, NOW).unwrap_err()),
+                msg_of(save_entry(&conn, &card, None, &f, w(NOW)).unwrap_err()),
                 code
             );
         }
@@ -961,18 +1115,114 @@ mod tests {
             played_at: Some(now_s + 3600),
             ..fields("x")
         };
-        save_entry(&conn, &card, None, &ok, NOW).unwrap();
+        save_entry(&conn, &card, None, &ok, w(NOW)).unwrap();
         for r in [-0.1, 10.1, f64::NAN] {
             let f = ReviewFields {
                 rating: Some(r),
                 ..review("x")
             };
             assert_eq!(
-                msg_of(save_review(&conn, &card, None, &f, NOW).unwrap_err()),
+                msg_of(save_review(&conn, &card, None, &f, w(NOW)).unwrap_err()),
                 "ratingOutOfRange"
             );
         }
         assert_eq!(rows(&conn, "reviews"), 0);
+    }
+
+    #[test]
+    fn a_save_or_delete_of_what_changed_meanwhile_is_refused() {
+        let (_tmp, conn) = db();
+        let card = keys(&["steam-1"]);
+        let id = save_entry(&conn, &card, None, &fields("shown"), w(NOW)).unwrap();
+        // A pull stored Game Journal's newer text after the editor opened.
+        conn.execute(
+            "UPDATE journal_entries SET body = 'from the web', edited_at = ?1 WHERE id = ?2",
+            params![NOW + 7, id],
+        )
+        .unwrap();
+        let stale = Some((id.as_str(), NOW));
+        assert_eq!(
+            msg_of(save_entry(&conn, &card, stale, &fields("mine"), w(NOW + 9)).unwrap_err()),
+            "editedMeanwhile"
+        );
+        assert_eq!(
+            msg_of(delete_entry(&conn, &card, (&id, NOW), w(NOW + 9)).unwrap_err()),
+            "changedBeforeDelete"
+        );
+        assert_eq!(
+            view(&conn, &card, None).unwrap().entries[0].body,
+            "from the web"
+        );
+        save_entry(
+            &conn,
+            &card,
+            Some((&id, NOW + 7)),
+            &fields("mine"),
+            w(NOW + 9),
+        )
+        .unwrap();
+        assert_eq!(view(&conn, &card, None).unwrap().entries[0].body, "mine");
+
+        let r = save_review(&conn, &card, None, &review("shown"), w(NOW)).unwrap();
+        conn.execute("UPDATE reviews SET edited_at = ?1", [NOW + 7])
+            .unwrap();
+        assert_eq!(
+            msg_of(
+                save_review(&conn, &card, Some((&r, NOW)), &review("x"), w(NOW + 9)).unwrap_err()
+            ),
+            "editedMeanwhile"
+        );
+        assert_eq!(
+            msg_of(delete_review(&conn, &card, (&r, NOW), w(NOW + 9)).unwrap_err()),
+            "changedBeforeDelete"
+        );
+    }
+
+    #[test]
+    fn signed_in_only_this_accounts_and_unsynced_rows_are_in_reach() {
+        let (_tmp, conn) = db();
+        let card = keys(&["steam-1"]);
+        let a = |now_ms| Writer {
+            scope: Some("a"),
+            now_ms,
+        };
+        let theirs = save_review(&conn, &card, None, &review("b's"), w(NOW)).unwrap();
+        let entry = save_entry(&conn, &card, None, &fields("b's"), w(NOW)).unwrap();
+        conn.execute("UPDATE reviews SET scope = 'b'", []).unwrap();
+        conn.execute("UPDATE journal_entries SET scope = 'b'", [])
+            .unwrap();
+        let v = view(&conn, &card, Some("a")).unwrap();
+        assert!(v.entries.is_empty() && v.review.is_none() && v.others.is_empty());
+        assert_eq!(
+            msg_of(
+                save_entry(&conn, &card, Some((&entry, NOW)), &fields("x"), a(NOW + 1))
+                    .unwrap_err()
+            ),
+            "journalEntryGone"
+        );
+        assert_eq!(
+            msg_of(delete_review(&conn, &card, (&theirs, NOW), a(NOW + 1)).unwrap_err()),
+            "reviewGone"
+        );
+        // Account b's review doesn't block a's own, which is written for a.
+        let mine = save_review(&conn, &card, None, &review("a's"), a(NOW + 2)).unwrap();
+        let scope: Option<String> = conn
+            .query_row("SELECT scope FROM reviews WHERE id = ?1", [&mine], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(scope.as_deref(), Some("a"));
+        assert_eq!(
+            view(&conn, &card, Some("a")).unwrap().review.unwrap().id,
+            mine
+        );
+        // Signed out, all show; the newer review is the editable one.
+        let v = view(&conn, &card, None).unwrap();
+        assert_eq!(
+            (v.review.unwrap().id, v.others[0].id.clone()),
+            (mine, theirs)
+        );
+        assert_eq!(v.entries.len(), 1);
     }
 
     #[test]

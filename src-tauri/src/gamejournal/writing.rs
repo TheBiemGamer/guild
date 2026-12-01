@@ -263,13 +263,15 @@ fn key_for(keep: Option<&str>, keys: &[String], targets: &HashSet<&str>) -> Opti
 }
 
 /// Takes one pulled record, unless the row has something left to send or belongs to another account. A conflict's
-/// Game Journal side follows the newest record.
+/// Game Journal side follows the newest record. During a full pull (`full`) a lower revision is taken too: the server
+/// may have been restored from a backup.
 fn take(
     conn: &Connection,
     kind: Kind,
     scope: &str,
     targets: &HashSet<&str>,
     r: &Record,
+    full: bool,
 ) -> Result<(), Error> {
     let l = local(conn, kind, &r.id)?;
     match l {
@@ -292,7 +294,7 @@ fn take(
             }
         }
         Some(l) if l.waiting() => {}
-        Some(l) if l.revision.is_some_and(|v| r.revision < v) => {}
+        Some(l) if !full && l.revision.is_some_and(|v| r.revision < v) => {}
         Some(_) if r.deleted_at.is_some() => remove(conn, kind, &r.id)?,
         Some(l) => {
             let key = key_for(Some(&l.key), &r.copy_keys, targets).unwrap_or(l.key);
@@ -335,7 +337,7 @@ fn store_page(
         });
     }
     for r in &page.records {
-        take(tx, kind, scope, targets, r)?;
+        take(tx, kind, scope, targets, r, f.sweep.is_some())?;
         if let Some(sweep) = &mut f.sweep {
             sweep.seen.insert(r.id.clone());
         }
@@ -382,21 +384,27 @@ fn candidates(conn: &Connection, kind: Kind, scope: &str) -> Result<Vec<String>,
     Ok(ids)
 }
 
-/// Writing this account still has to send or the owner has to settle: "Synced" waits for it.
-pub(super) fn waiting(conn: &Connection, scope: &str) -> Result<bool, Error> {
-    let mut any = false;
+/// Writing this account still has: rows to send, and conflicts the owner has to settle. Both keep "Synced" back; only
+/// rows to send are worth another pass.
+pub(super) fn waiting(conn: &Connection, scope: &str) -> Result<(bool, bool), Error> {
+    let (mut send, mut settle) = (false, false);
     for kind in [Kind::Journal, Kind::Review] {
-        any |= conn.query_row(
+        let (s, c): (bool, bool) = conn.query_row(
             &format!(
-                "SELECT EXISTS (SELECT 1 FROM {} WHERE (dirty = 1 OR sent IS NOT NULL OR conflict IS NOT NULL)
-                    AND (scope IS NULL OR scope = ?1) AND key NOT LIKE 'custom-%')",
+                "SELECT
+                    EXISTS (SELECT 1 FROM {0} WHERE (dirty = 1 OR sent IS NOT NULL) AND conflict IS NULL
+                        AND (scope IS NULL OR scope = ?1) AND key NOT LIKE 'custom-%'),
+                    EXISTS (SELECT 1 FROM {0} WHERE conflict IS NOT NULL
+                        AND (scope IS NULL OR scope = ?1) AND key NOT LIKE 'custom-%')",
                 kind.table()
             ),
             [scope],
-            |r| r.get::<_, bool>(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
+        send |= s;
+        settle |= c;
     }
-    Ok(any)
+    Ok((send, settle))
 }
 
 /// The card a row's key is on, as Game Journal sees it; a key on no card is sent alone. `custom-*` never syncs.
@@ -836,52 +844,62 @@ impl<S: CredentialStore> Session<S> {
     }
 }
 
-/// The owner keeps one side of a conflict on row `id` of the card with these copy keys. "This PC" sends this PC's
-/// version over Game Journal's revision (under a new id when Game Journal no longer has it); "Game Journal" takes its
-/// version here.
+/// The owner keeps one side of a conflict on row `id` of the card with these copy keys, as the panel showed it
+/// (Game Journal's `revision`, none when gone). "This PC" sends this PC's version over Game Journal's revision (under a
+/// new id when Game Journal no longer has it); "Game Journal" takes its version here. A conflict that moved on since
+/// is left as it is now, for the owner to see.
 pub fn resolve(
     conn: &Connection,
     kind: Kind,
     keys: &[String],
     id: &str,
-    keep: KeepSide,
+    (keep, shown): (KeepSide, Option<i64>),
+    scope: Option<&str>,
 ) -> Result<(), Error> {
     let gone = match kind {
         Kind::Journal => msg!(journalEntryGone),
         Kind::Review => msg!(reviewGone),
     };
-    let Some(l) = local(conn, kind, id)? else {
+    let tx = Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let Some(l) = local(&tx, kind, id)? else {
         return Err(gone.into());
     };
-    if !keys.contains(&l.key) {
+    let theirs_scope = l.scope.as_deref();
+    if !keys.contains(&l.key) || scope.is_some_and(|s| theirs_scope.is_some_and(|t| t != s)) {
         return Err(gone.into());
     }
     let Some(theirs) = l.conflict else {
         return Ok(());
     };
+    if theirs.as_ref().map(|r| r.revision) != shown {
+        return Ok(());
+    }
     let table = kind.table();
     match (keep, theirs) {
-        (KeepSide::ThisPc, None) if l.deleted => remove(conn, kind, id)?,
+        (KeepSide::ThisPc, None) if l.deleted => remove(&tx, kind, id)?,
         (KeepSide::ThisPc, None) => {
-            conn.execute(
+            tx.execute(
                 &format!(
                     "UPDATE {table} SET id = ?2, revision = NULL, game_id = NULL, sent = NULL, conflict = NULL,
                         dirty = 1 WHERE id = ?1"
                 ),
-                params![id, journal::new_id(conn)?],
+                params![id, journal::new_id(&tx)?],
             )?;
         }
         (KeepSide::ThisPc, Some(r)) => {
-            conn.execute(
-                &format!("UPDATE {table} SET revision = ?2, sent = NULL, conflict = NULL, dirty = 1 WHERE id = ?1"),
+            tx.execute(
+                &format!(
+                    "UPDATE {table} SET revision = ?2, sent = NULL, conflict = NULL, dirty = 1 WHERE id = ?1"
+                ),
                 params![id, r.revision],
             )?;
         }
         (KeepSide::GameJournal, Some(r)) if r.deleted_at.is_none() => {
-            store(conn, kind, &r, &l.key, l.scope.as_deref())?;
+            store(&tx, kind, &r, &l.key, l.scope.as_deref())?;
         }
-        (KeepSide::GameJournal, _) => remove(conn, kind, id)?,
+        (KeepSide::GameJournal, _) => remove(&tx, kind, id)?,
     }
+    tx.commit()?;
     Ok(())
 }
 

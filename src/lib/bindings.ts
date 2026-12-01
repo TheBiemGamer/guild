@@ -145,14 +145,18 @@ export const commands = {
 	deleteCollection: (id: number) => __TAURI_INVOKE<null>("delete_collection", { id }),
 	setInCollection: (key: string, id: number, on: boolean) => __TAURI_INVOKE<null>("set_in_collection", { key, id, on }),
 	journal: (key: string) => __TAURI_INVOKE<JournalView>("journal", { key }),
-	/**  A new entry when `id` is null, else an edit of that entry. */
-	saveJournalEntry: (key: string, id: string | null, fields: EntryFields) => __TAURI_INVOKE<JournalView>("save_journal_entry", { key, id, fields }),
-	deleteJournalEntry: (key: string, id: string) => __TAURI_INVOKE<JournalView>("delete_journal_entry", { key, id }),
-	/**  A new review when `id` is null, else an edit of the card's review. */
-	saveReview: (key: string, id: string | null, fields: ReviewFields) => __TAURI_INVOKE<JournalView>("save_review", { key, id, fields }),
-	deleteReview: (key: string, id: string) => __TAURI_INVOKE<JournalView>("delete_review", { key, id }),
-	/**  Settles a conflict on the card's entry (or, with `review`, its review) `id` by keeping one side. */
-	keepVersion: (key: string, id: string, review: boolean, keep: KeepSide) => __TAURI_INVOKE<JournalView>("keep_version", { key, id, review, keep }),
+	/**  A new entry when `id` is null, else an edit of that entry as the editor showed it (`seen`, its `editedAt`). */
+	saveJournalEntry: (key: string, id: string | null, seen: number | null, fields: EntryFields) => __TAURI_INVOKE<JournalView>("save_journal_entry", { key, id, seen, fields }),
+	/**  Deletes the entry as the tab showed it (`seen`, its `editedAt`). */
+	deleteJournalEntry: (key: string, id: string, seen: number) => __TAURI_INVOKE<JournalView>("delete_journal_entry", { key, id, seen }),
+	/**  A new review when `id` is null, else an edit of the card's review as the editor showed it (`seen`). */
+	saveReview: (key: string, id: string | null, seen: number | null, fields: ReviewFields) => __TAURI_INVOKE<JournalView>("save_review", { key, id, seen, fields }),
+	deleteReview: (key: string, id: string, seen: number) => __TAURI_INVOKE<JournalView>("delete_review", { key, id, seen }),
+	/**
+	 *  Settles a conflict on the card's entry (or, with `review`, its review) `id` by keeping one side, as the panel
+	 *  showed it (`theirs`, Game Journal's revision; null when it is gone there).
+	 */
+	keepVersion: (key: string, id: string, review: boolean, keep: KeepSide, theirs: number | null) => __TAURI_INVOKE<JournalView>("keep_version", { key, id, review, keep, theirs }),
 	/**  Opens Epic's login window, hands the code to Legendary, then loads the Epic library. */
 	epicLogIn: () => __TAURI_INVOKE<null>("epic_log_in"),
 	dismissEpicNotice: () => __TAURI_INVOKE<void>("dismiss_epic_notice"),
@@ -913,11 +917,25 @@ export type SyncConflict = {
 	theirs: Theirs | null,
 	/**  When Game Journal's version was edited or deleted, in unix ms; unknown once it is gone for good. */
 	editedAt: number | null,
+	/**
+	 *  Game Journal's revision; none once it is gone for good. Keeping a side names it, so a newer one isn't decided
+	 *  unseen.
+	 */
+	revision: number | null,
 };
 
+/**  Game Journal's version of an entry or review; the other kind's fields are none. */
 export type Theirs = {
 	title: string | null,
 	body: string,
+	visibility: Visibility,
+	playedAt: number | null,
+	durationMinutes: number | null,
+	mood: string | null,
+	spoilerLevel: SpoilerLevel | null,
+	rating: number | null,
+	containsSpoilers: boolean | null,
+	status: ReviewStatus | null,
 };
 
 /**  Seconds; `None` when unknown. */

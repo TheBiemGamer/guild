@@ -155,6 +155,35 @@ fn review_fields(text: &str) -> ReviewFields {
     }
 }
 
+fn w(now_ms: i64) -> journal::Writer<'static> {
+    journal::Writer {
+        scope: None,
+        now_ms,
+    }
+}
+
+/// When the row was last edited, as the UI showed it.
+fn seen(conn: &Connection, id: &str) -> i64 {
+    conn.query_row(
+        "SELECT edited_at FROM journal_entries WHERE id = ?1 UNION SELECT edited_at FROM reviews WHERE id = ?1",
+        [id],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// Keeps one side of a conflict as the panel shows it now.
+fn settle(
+    conn: &Connection,
+    kind: Kind,
+    keys: &[String],
+    id: &str,
+    keep: KeepSide,
+) -> Result<(), Error> {
+    let shown = local(conn, kind, id)?.and_then(|l| l.conflict?.map(|r| r.revision));
+    resolve(conn, kind, keys, id, (keep, shown), None)
+}
+
 impl Setup {
     /// One sync with these answers after the empty status feed; returns the requests after it.
     fn sync(&self, cards: Vec<Card>, answers: Vec<String>) -> Vec<String> {
@@ -176,7 +205,7 @@ impl Setup {
     }
 
     fn write(&self, keys: &[&str], text: &str) -> String {
-        journal::save_entry(&self.conn(), &strings(keys), None, &fields(text), NOW).unwrap()
+        journal::save_entry(&self.conn(), &strings(keys), None, &fields(text), w(NOW)).unwrap()
     }
 
     fn local(&self, kind: Kind, id: &str) -> Option<Local> {
@@ -194,7 +223,7 @@ impl Setup {
     }
 
     fn view(&self, keys: &[&str]) -> journal::JournalView {
-        journal::view(&self.conn(), &strings(keys)).unwrap()
+        journal::view(&self.conn(), &strings(keys), None).unwrap()
     }
 }
 
@@ -253,9 +282,9 @@ fn a_lost_create_goes_again_before_the_edit_after_it() {
     journal::save_entry(
         &t.conn(),
         &strings(&["gog-9"]),
-        Some(&id),
+        Some((&id, seen(&t.conn(), &id))),
         &fields("second"),
-        NOW + 5,
+        w(NOW + 5),
     )
     .unwrap();
 
@@ -292,9 +321,9 @@ fn a_stale_base_is_a_conflict_and_either_side_can_be_kept() {
         journal::save_entry(
             &t.conn(),
             &strings(&["steam-1"]),
-            Some(ID),
+            Some((ID, seen(&t.conn(), ID))),
             &fields("mine"),
-            NOW,
+            w(NOW),
         )
         .unwrap();
         let cards = || vec![card(&["steam-1"])];
@@ -324,7 +353,7 @@ fn a_stale_base_is_a_conflict_and_either_side_can_be_kept() {
             "newer"
         );
 
-        resolve(&t.conn(), Kind::Journal, &strings(&["steam-1"]), ID, keep).unwrap();
+        settle(&t.conn(), Kind::Journal, &strings(&["steam-1"]), ID, keep).unwrap();
         match keep {
             KeepSide::GameJournal => {
                 let row = t.local(Kind::Journal, ID).unwrap();
@@ -363,7 +392,7 @@ fn a_review_written_on_both_sides_takes_game_journals_id() {
         &strings(&["steam-1"]),
         None,
         &review_fields("mine"),
-        NOW,
+        w(NOW),
     )
     .unwrap();
     let cards = || vec![card(&["steam-1"])];
@@ -384,7 +413,7 @@ fn a_review_written_on_both_sides_takes_game_journals_id() {
     assert_eq!((r.id.as_str(), r.body.as_str()), (theirs, "mine"));
     assert_eq!(r.conflict.unwrap().theirs.unwrap().body, "web");
 
-    resolve(
+    settle(
         &t.conn(),
         Kind::Review,
         &strings(&["steam-1"]),
@@ -416,7 +445,7 @@ fn a_review_from_before_a_merge_becomes_the_cards_own() {
         &strings(&["epic-A"]),
         None,
         &review_fields("epic"),
-        NOW,
+        w(NOW),
     )
     .unwrap();
     let merged = || vec![card(&["steam-1", "epic-A"])];
@@ -451,7 +480,13 @@ fn deletes_reach_the_other_side() {
     t.pulled(entry(ID, 2, "gone here", &["steam-1"]), "steam-1");
     let other = "0b7e2f4c-1d2a-4c3b-8e9f-000000000002";
     t.pulled(entry(other, 1, "gone there", &["steam-1"]), "steam-1");
-    journal::delete_entry(&t.conn(), &strings(&["steam-1"]), ID, NOW).unwrap();
+    journal::delete_entry(
+        &t.conn(),
+        &strings(&["steam-1"]),
+        (ID, seen(&t.conn(), ID)),
+        w(NOW),
+    )
+    .unwrap();
     let mut answers = vec![
         page(
             "entries",
@@ -490,9 +525,9 @@ fn an_expired_cursor_pulls_everything_and_sweeps_only_after_the_catch_up() {
     journal::save_entry(
         &t.conn(),
         &strings(&["steam-1"]),
-        Some(edited),
+        Some((edited, seen(&t.conn(), edited))),
         &fields("pending"),
-        NOW,
+        w(NOW),
     )
     .unwrap();
     {
@@ -557,7 +592,7 @@ fn an_expired_cursor_pulls_everything_and_sweeps_only_after_the_catch_up() {
     );
 
     // "This PC" writes it again under a new id.
-    resolve(
+    settle(
         &t.conn(),
         Kind::Journal,
         &strings(&["steam-1"]),
@@ -590,9 +625,9 @@ fn an_equal_revision_applies_only_when_nothing_waits() {
     journal::save_entry(
         &t.conn(),
         &strings(&["epic-B"]),
-        Some(other),
+        Some((other, seen(&t.conn(), other))),
         &fields("edited"),
-        NOW,
+        w(NOW),
     )
     .unwrap();
     // Regrouped on Game Journal: the same revisions, new copy keys.
@@ -684,7 +719,13 @@ fn a_spent_new_game_budget_keeps_the_write_pending() {
 fn a_synced_delete_answered_not_found_is_done() {
     let t = setup();
     t.pulled(entry(ID, 1, "x", &["steam-1"]), "steam-1");
-    journal::delete_entry(&t.conn(), &strings(&["steam-1"]), ID, NOW).unwrap();
+    journal::delete_entry(
+        &t.conn(),
+        &strings(&["steam-1"]),
+        (ID, seen(&t.conn(), ID)),
+        w(NOW),
+    )
+    .unwrap();
     let mut answers = full("entries", json!([]));
     answers.push(error("404 Not Found", "not_found", ""));
     answers.extend(full("reviews", json!([])));
@@ -701,7 +742,13 @@ fn a_delete_after_a_lost_create_keeps_a_tombstone_and_deletes_there() {
     let mut answers = full("entries", json!([]));
     answers.push(String::new());
     t.sync(cards(), answers);
-    journal::delete_entry(&t.conn(), &strings(&["steam-1"]), &id, NOW + 1).unwrap();
+    journal::delete_entry(
+        &t.conn(),
+        &strings(&["steam-1"]),
+        (&id, seen(&t.conn(), &id)),
+        w(NOW + 1),
+    )
+    .unwrap();
     assert!(t.local(Kind::Journal, &id).is_some());
     let requests = t.sync(
         cards(),
@@ -746,18 +793,24 @@ fn live_journal_and_reviews_between_two_pcs() {
     let sync = |s: &Test| {
         tauri::async_runtime::block_on(s.sync(cards(), Arc::new(|_, _| true)));
     };
-    let view = |s: &Test, key: &str| journal::view(&conn(s), &strings(&[key])).unwrap();
+    let view = |s: &Test, key: &str| journal::view(&conn(s), &strings(&[key]), None).unwrap();
     let now = crate::library::unix_now() * 1000;
 
     // PC a writes offline, then both uploads go up; PC b pulls them.
-    let id =
-        journal::save_entry(&conn(&a), &strings(&[&steam]), None, &fields("from a"), now).unwrap();
+    let id = journal::save_entry(
+        &conn(&a),
+        &strings(&[&steam]),
+        None,
+        &fields("from a"),
+        w(now),
+    )
+    .unwrap();
     journal::save_review(
         &conn(&a),
         &strings(&[&steam]),
         None,
         &review_fields("a's review"),
-        now,
+        w(now),
     )
     .unwrap();
     sync(&a);
@@ -802,18 +855,18 @@ fn live_journal_and_reviews_between_two_pcs() {
     journal::save_entry(
         &conn(&b),
         &strings(&[&steam]),
-        Some(&id),
+        Some((&id, seen(&conn(&b), &id))),
         &fields("b edit"),
-        now + 1000,
+        w(now + 1000),
     )
     .unwrap();
     sync(&b);
     journal::save_entry(
         &conn(&a),
         &strings(&[&steam]),
-        Some(&id),
+        Some((&id, seen(&conn(&a), &id))),
         &fields("a edit"),
-        now + 2000,
+        w(now + 2000),
     )
     .unwrap();
     sync(&a);
@@ -829,7 +882,7 @@ fn live_journal_and_reviews_between_two_pcs() {
         ),
         ("a edit", "b edit")
     );
-    resolve(
+    settle(
         &conn(&a),
         Kind::Journal,
         &strings(&[&steam]),
@@ -852,7 +905,7 @@ fn live_journal_and_reviews_between_two_pcs() {
         &strings(&[&gog]),
         None,
         &review_fields("gog on a"),
-        now,
+        w(now),
     )
     .unwrap();
     journal::save_review(
@@ -860,7 +913,7 @@ fn live_journal_and_reviews_between_two_pcs() {
         &strings(&[&gog]),
         None,
         &review_fields("gog on b"),
-        now,
+        w(now),
     )
     .unwrap();
     sync(&a);
@@ -870,7 +923,7 @@ fn live_journal_and_reviews_between_two_pcs() {
     let r = view(&b, &gog).review.unwrap();
     assert_eq!(r.id, theirs);
     assert_eq!(r.conflict.clone().unwrap().theirs.unwrap().body, "gog on a");
-    resolve(
+    settle(
         &conn(&b),
         Kind::Review,
         &strings(&[&gog]),
@@ -882,7 +935,13 @@ fn live_journal_and_reviews_between_two_pcs() {
     assert_eq!(view(&b, &gog).others.len(), 0);
 
     // A delete on b reaches a.
-    journal::delete_entry(&conn(&b), &strings(&[&steam]), &id, now + 3000).unwrap();
+    journal::delete_entry(
+        &conn(&b),
+        &strings(&[&steam]),
+        (&id, seen(&conn(&b), &id)),
+        w(now + 3000),
+    )
+    .unwrap();
     sync(&b);
     sync(&a);
     assert!(view(&a, &steam).entries.iter().all(|e| e.id != id));
@@ -898,4 +957,105 @@ fn live_journal_and_reviews_between_two_pcs() {
     sync(&a);
     assert!(view(&a, &steam).entries.iter().any(|e| e.body == "twice"));
     assert!(a.synced_lately().is_some());
+}
+
+#[test]
+fn a_row_written_for_one_account_never_goes_to_another() {
+    let t = setup();
+    let other = journal::Writer {
+        scope: Some("_test|http://127.0.0.1:1 someone-else"),
+        now_ms: NOW,
+    };
+    journal::save_entry(
+        &t.conn(),
+        &strings(&["steam-1"]),
+        None,
+        &fields("a's"),
+        other,
+    )
+    .unwrap();
+    let mut answers = full("entries", json!([]));
+    answers.extend(full("reviews", json!([])));
+    let requests = t.sync(vec![card(&["steam-1"])], answers);
+    assert!(requests.iter().all(|r| r.starts_with("GET ")));
+}
+
+#[test]
+fn a_conflict_that_moved_on_is_not_settled_unseen() {
+    let t = setup();
+    t.pulled(entry(ID, 1, "old", &["steam-1"]), "steam-1");
+    journal::save_entry(
+        &t.conn(),
+        &strings(&["steam-1"]),
+        Some((ID, seen(&t.conn(), ID))),
+        &fields("mine"),
+        w(NOW),
+    )
+    .unwrap();
+    let mut theirs = entry(ID, 2, "theirs", &["steam-1"]);
+    theirs["visibility"] = json!("PUBLIC");
+    theirs["durationMinutes"] = json!(90);
+    let mut answers = full("entries", json!([]));
+    answers.push(conflict(theirs));
+    answers.extend(full("reviews", json!([])));
+    t.sync(vec![card(&["steam-1"])], answers);
+    let c = t.view(&["steam-1"]).entries[0].conflict.clone().unwrap();
+    let shown = c.revision;
+    // The panel shows the fields that differ, not only the text.
+    let side = c.theirs.unwrap();
+    assert_eq!(
+        (side.visibility, side.duration_minutes),
+        (Visibility::Public, Some(90))
+    );
+    t.sync(
+        vec![card(&["steam-1"])],
+        vec![
+            journal(json!([entry(ID, 3, "newer", &["steam-1"])]), "c2"),
+            reviews(json!([]), "r3"),
+        ],
+    );
+    let keys = strings(&["steam-1"]);
+    resolve(
+        &t.conn(),
+        Kind::Journal,
+        &keys,
+        ID,
+        (KeepSide::GameJournal, shown),
+        None,
+    )
+    .unwrap();
+    let v = t.view(&["steam-1"]);
+    assert_eq!(v.entries[0].body, "mine");
+    assert_eq!(v.entries[0].conflict.clone().unwrap().revision, Some(3));
+}
+
+#[test]
+fn a_conflict_alone_does_not_wake_the_sync_again() {
+    let t = setup();
+    t.pulled(entry(ID, 1, "old", &["steam-1"]), "steam-1");
+    t.conn()
+        .execute("UPDATE journal_entries SET conflict = 'null'", [])
+        .unwrap();
+    let mut answers = full("entries", json!([]));
+    answers.extend(full("reviews", json!([])));
+    t.sync(vec![card(&["steam-1"])], answers);
+    assert!(!t.synced());
+    let woken = tauri::async_runtime::block_on(async {
+        tokio::time::timeout(Duration::from_millis(50), t.session.woken())
+            .await
+            .is_ok()
+    });
+    assert!(!woken);
+}
+
+#[test]
+fn a_full_pull_takes_a_lower_revision_on_a_clean_row() {
+    let t = setup();
+    t.pulled(entry(ID, 5, "before the restore", &["steam-1"]), "steam-1");
+    let mut answers = full("entries", json!([entry(ID, 2, "restored", &["steam-1"])]));
+    answers.extend(full("reviews", json!([])));
+    t.sync(vec![card(&["steam-1"])], answers);
+    let v = t.view(&["steam-1"]);
+    assert_eq!(v.entries[0].body, "restored");
+    assert_eq!(t.local(Kind::Journal, ID).unwrap().revision, Some(2));
 }
