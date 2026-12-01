@@ -23,7 +23,7 @@ use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use super::client::{ApiError, Client, ItemResult, Separate, StatusPage};
-use super::{Credential, CredentialStore, NS, Session, key, profile_key};
+use super::{Credential, CredentialStore, NS, Session, key, profile_key, writing};
 use crate::cache::db;
 use crate::library::Error;
 use crate::msg::Msg;
@@ -32,7 +32,7 @@ use crate::view::{PlayStatus, parse_status};
 /// Items per `POST`, the server's limit.
 const BATCH: usize = 500;
 /// Seconds to wait on a 429 that doesn't say how long, and the most any `Retry-After` is waited.
-const BUSY_WAIT: u64 = 60;
+pub(super) const BUSY_WAIT: u64 = 60;
 const MAX_WAIT: u64 = 300;
 
 /// A library card as Game Journal sees it.
@@ -380,7 +380,7 @@ fn newest_game<'a>(
 }
 
 /// Game Journal keeps an Epic cover only from its own CDN.
-fn epic_cover(url: &str) -> Option<String> {
+pub(super) fn epic_cover(url: &str) -> Option<String> {
     let parsed = Url::parse(url).ok()?;
     (parsed.scheme() == "https"
         && parsed.host_str() == Some("cdn1.epicgames.com")
@@ -414,10 +414,10 @@ fn refusal(scope: &str, card: &Card, (status, at): Observation) -> String {
 }
 
 /// One sync's account and cards.
-struct Pass {
-    generation: u64,
-    scope: String,
-    cards: Vec<Card>,
+pub(super) struct Pass {
+    pub(super) generation: u64,
+    pub(super) scope: String,
+    pub(super) cards: Vec<Card>,
 }
 
 /// How a push went, for the log and "Synced".
@@ -432,7 +432,7 @@ struct Pushed {
 
 /// Why a sync stopped early.
 #[derive(Debug)]
-enum Stop {
+pub(super) enum Stop {
     Api(ApiError),
     Db(Msg),
     /// Logged out or in again meanwhile.
@@ -510,12 +510,12 @@ fn due(memory: &Memory, conn: &Connection, pass: &Pass) -> Result<(Vec<Due>, usi
 }
 
 impl<S: CredentialStore> Session<S> {
-    /// Asks for a status sync soon (`woken`).
-    pub fn wake_statuses(&self) {
+    /// Asks for a sync soon (`woken`).
+    pub fn wake_sync(&self) {
         self.statuses.wake.notify_one();
     }
 
-    /// Returns once `wake_statuses` was called, also when that was before this waited.
+    /// Returns once `wake_sync` was called, also when that was before this waited.
     pub async fn woken(&self) {
         self.statuses.wake.notified().await;
     }
@@ -534,7 +534,7 @@ impl<S: CredentialStore> Session<S> {
     }
 
     /// The account the status sync state belongs to: the build, the server and the user id from `GET /me`.
-    fn scope(&self, credential: &Credential) -> Option<String> {
+    pub(super) fn scope(&self, credential: &Credential) -> Option<String> {
         Some(format!(
             "{NS}|{} {}",
             credential.origin,
@@ -542,7 +542,7 @@ impl<S: CredentialStore> Session<S> {
         ))
     }
 
-    /// When the status sync last completed for this log-in.
+    /// When a sync last completed for this log-in.
     pub fn statuses_synced(&self, credential: &Credential) -> Option<i64> {
         let scope = self.scope(credential)?;
         feed(&self.conn().ok()?, &scope).ok()?.synced
@@ -559,7 +559,7 @@ impl<S: CredentialStore> Session<S> {
         synced.filter(|(g, _)| *g == generation).map(|(_, at)| at)
     }
 
-    fn current(&self, generation: u64) -> Result<(), Stop> {
+    pub(super) fn current(&self, generation: u64) -> Result<(), Stop> {
         if self.generation.load(Ordering::SeqCst) == generation {
             Ok(())
         } else {
@@ -568,7 +568,7 @@ impl<S: CredentialStore> Session<S> {
     }
 
     /// Waits out a rate limit (at most `MAX_WAIT`), ending at once when the log-in changes.
-    async fn hold_off(&self, generation: u64, seconds: Option<u64>) -> Result<(), Stop> {
+    pub(super) async fn hold_off(&self, generation: u64, seconds: Option<u64>) -> Result<(), Stop> {
         let changed = self.statuses.changed.notified();
         tokio::pin!(changed);
         changed.as_mut().enable();
@@ -582,7 +582,7 @@ impl<S: CredentialStore> Session<S> {
 
     /// Runs `f` in one write transaction, only while `generation` is still the session's: holding `life` keeps a
     /// log-out from landing in between. `life` is let go while another writer holds the database.
-    fn apply<T>(
+    pub(super) fn apply<T>(
         &self,
         generation: u64,
         f: impl FnOnce(&Transaction) -> Result<T, Error>,
@@ -612,10 +612,21 @@ impl<S: CredentialStore> Session<S> {
         unreachable!("the loop returns")
     }
 
-    /// One status sync while logged in. `still` says whether a card (its key and copy keys) is still in the library as
-    /// it was. Quiet: a failure is logged and ends the run, and a 401 logs out. Returns how many cards' local status
-    /// changed.
+    /// One sync while logged in: play statuses, then journal entries, then reviews (`writing`). Statuses go first, so a
+    /// card's game and its copy keys are grouped on Game Journal before writing is created on it. `still` says whether
+    /// a card (its key and copy keys) is still in the library as it was. Quiet: a failure is logged and ends the run,
+    /// and a 401 logs out. Returns how many cards' local status changed.
+    pub async fn sync(self: &Arc<Self>, cards: Vec<Card>, still: Still) -> usize {
+        self.sync_feeds(cards, still, true).await
+    }
+
+    /// Play statuses only.
+    #[cfg(test)]
     pub async fn sync_statuses(self: &Arc<Self>, cards: Vec<Card>, still: Still) -> usize {
+        self.sync_feeds(cards, still, false).await
+    }
+
+    async fn sync_feeds(self: &Arc<Self>, cards: Vec<Card>, still: Still, writing: bool) -> usize {
         let (generation, credential) = self.run(Self::snapshot).await;
         let credential = match credential {
             Ok(Some(c)) => c,
@@ -655,23 +666,24 @@ impl<S: CredentialStore> Session<S> {
             scope,
             cards,
         });
-        let adopted = match self.pull(&pass, &client).await {
-            Ok(()) => {
-                let p = Arc::clone(&pass);
-                self.run(move |s| s.apply(p.generation, |tx| adopt(tx, &p)))
-                    .await
-            }
-            Err(stop) => Err(stop),
-        };
-        let adopted = match adopted {
-            Ok(adopted) => adopted,
-            Err(stop) => {
-                self.stopped_sync(generation, stop).await;
-                return 0;
-            }
-        };
         let mut pushed = Pushed::default();
-        let result = self.push(&pass, &client, &still, &mut pushed).await;
+        let mut left = 0;
+        let result = async {
+            self.pull(&pass, &client).await?;
+            let p = Arc::clone(&pass);
+            pushed.changed += self
+                .run(move |s| s.apply(p.generation, |tx| adopt(tx, &p)))
+                .await?;
+            self.push(&pass, &client, &still, &mut pushed).await?;
+            if writing {
+                for kind in [writing::Kind::Journal, writing::Kind::Review] {
+                    self.sync_writing(kind, &pass, &client, &still, &mut left)
+                        .await?;
+                }
+            }
+            Ok::<_, Stop>(())
+        }
+        .await;
         if pushed.refused > 0 {
             tracing::warn!(
                 count = pushed.refused,
@@ -679,15 +691,18 @@ impl<S: CredentialStore> Session<S> {
             );
         }
         match result {
-            Ok(()) if pushed.left == 0 && pushed.refused == 0 => {
+            Ok(()) if pushed.left == 0 && pushed.refused == 0 && left == 0 => {
                 let now = crate::library::unix_now();
                 let p = Arc::clone(&pass);
-                // Complete only when nothing waits: no card held back, and no edit made while the answers came.
+                // Complete only when nothing waits: no card or writing held back, and no edit made while the answers came.
                 let saved = self
                     .run(move |s| {
                         s.apply(p.generation, |tx| {
                             let (due, blocked) = due(&s.statuses, tx, &p)?;
-                            if !due.is_empty() || blocked > 0 {
+                            if !due.is_empty()
+                                || blocked > 0
+                                || (writing && writing::waiting(tx, &p.scope)?)
+                            {
                                 return Ok(false);
                             }
                             let mut f = feed(tx, &p.scope)?;
@@ -704,26 +719,26 @@ impl<S: CredentialStore> Session<S> {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner()) = Some((generation, now));
                     }
-                    Ok(false) => self.wake_statuses(),
+                    Ok(false) => self.wake_sync(),
                     Err(stop) => self.stopped_sync(generation, stop).await,
                 }
             }
             Ok(()) => {}
             Err(stop) => self.stopped_sync(generation, stop).await,
         }
-        adopted + pushed.changed
+        pushed.changed
     }
 
-    async fn stopped_sync(self: &Arc<Self>, generation: u64, stop: Stop) {
+    pub(super) async fn stopped_sync(self: &Arc<Self>, generation: u64, stop: Stop) {
         match stop {
             Stop::Api(ApiError::Unauthorized) => {
                 if let Err(e) = self.run(move |s| s.lose(generation)).await {
                     tracing::warn!("forgetting the Game Journal log-in: {e}");
                 }
             }
-            Stop::Api(e) => tracing::warn!("Game Journal status sync: {e:?}"),
-            Stop::Db(e) => tracing::warn!("Game Journal status sync: {e}"),
-            Stop::Stale => tracing::info!("Game Journal status sync stopped: logged out meanwhile"),
+            Stop::Api(e) => tracing::warn!("Game Journal sync: {e:?}"),
+            Stop::Db(e) => tracing::warn!("Game Journal sync: {e}"),
+            Stop::Stale => tracing::info!("Game Journal sync stopped: logged out meanwhile"),
         }
     }
 
@@ -792,7 +807,7 @@ impl<S: CredentialStore> Session<S> {
             });
             if batch.len() < before {
                 pushed.left += before - batch.len();
-                self.wake_statuses();
+                self.wake_sync();
             }
             if batch.is_empty() {
                 continue;

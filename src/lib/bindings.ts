@@ -151,6 +151,8 @@ export const commands = {
 	/**  A new review when `id` is null, else an edit of the card's review. */
 	saveReview: (key: string, id: string | null, fields: ReviewFields) => __TAURI_INVOKE<JournalView>("save_review", { key, id, fields }),
 	deleteReview: (key: string, id: string) => __TAURI_INVOKE<JournalView>("delete_review", { key, id }),
+	/**  Settles a conflict on the card's entry (or, with `review`, its review) `id` by keeping one side. */
+	keepVersion: (key: string, id: string, review: boolean, keep: KeepSide) => __TAURI_INVOKE<JournalView>("keep_version", { key, id, review, keep }),
 	/**  Opens Epic's login window, hands the code to Legendary, then loads the Epic library. */
 	epicLogIn: () => __TAURI_INVOKE<null>("epic_log_in"),
 	dismissEpicNotice: () => __TAURI_INVOKE<void>("dismiss_epic_notice"),
@@ -275,7 +277,7 @@ export const commands = {
 	gameJournalOpenPage: (attempt: number) => __TAURI_INVOKE<null>("game_journal_open_page", { attempt }),
 	gameJournalLogOut: () => __TAURI_INVOKE<null>("game_journal_log_out"),
 	gameJournalDismiss: () => __TAURI_INVOKE<void>("game_journal_dismiss"),
-	/**  When play statuses last synced, if a sync completed since Guild started; reads neither the keyring nor the server. */
+	/**  When a sync last completed, if one did since Guild started; reads neither the keyring nor the server. */
 	gameJournalSynced: () => __TAURI_INVOKE<number | null>("game_journal_synced"),
 	/**  Opens an installed game's folder in File Explorer. */
 	openFolder: (key: string) => __TAURI_INVOKE<null>("open_folder", { key }),
@@ -506,7 +508,7 @@ export type GameJournalView = {
 	attention: boolean,
 	/**  The keyring can't be read, or refused to forget a session Game Journal ended. */
 	error: Msg | null,
-	/**  When play statuses last synced with this log-in, in Unix seconds. */
+	/**  When a sync with this log-in last completed with nothing left over, in Unix seconds. */
 	synced: number | null,
 };
 
@@ -585,6 +587,9 @@ export type JournalEntry = {
 	writtenAt: number,
 	/**  Unix ms. */
 	editedAt: number,
+	/**  Deleted on this PC; shown only while in conflict. */
+	deleted: boolean,
+	conflict: SyncConflict | null,
 };
 
 /**  A card's Journal tab. */
@@ -599,6 +604,9 @@ export type JournalView = {
 
 /**  The answer to a cloud save conflict. */
 export type Keep = "cloud" | "local";
+
+/**  Which side of a conflict the owner keeps. */
+export type KeepSide = "thisPc" | "gameJournal";
 
 /**  A copy's own launch options, kept in `game_prefs` as JSON. `exe` is relative to the install folder. */
 export type LaunchOptions = {
@@ -760,6 +768,9 @@ export type Review = {
 	publishedAt: number | null,
 	/**  Unix ms. */
 	editedAt: number,
+	/**  Deleted on this PC; shown only while in conflict. */
+	deleted: boolean,
+	conflict: SyncConflict | null,
 };
 
 export type ReviewFields = {
@@ -895,6 +906,19 @@ export type StoreLogin =
 "noTool" | "loggedOut" | "loggedIn" | 
 /**  The tool couldn't confirm the login, e.g. offline: keep the last known games. */
 "unreachable";
+
+/**  Changed on this PC and on Game Journal: Game Journal's side, until the owner keeps one. */
+export type SyncConflict = {
+	/**  Game Journal's version; none when it was deleted there. */
+	theirs: Theirs | null,
+	/**  When Game Journal's version was edited or deleted, in unix ms; unknown once it is gone for good. */
+	editedAt: number | null,
+};
+
+export type Theirs = {
+	title: string | null,
+	body: string,
+};
 
 /**  Seconds; `None` when unknown. */
 export type TimeToBeat = {

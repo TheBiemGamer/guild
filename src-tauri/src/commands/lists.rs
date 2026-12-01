@@ -78,7 +78,7 @@ pub async fn set_status(app: AppHandle, key: String, status: PlayStatus) -> Res<
             cache::db::set_status(conn, &keys, status, crate::library::unix_now())
                 .map_err(Msg::from)
         })?;
-        state.game_journal.wake_statuses();
+        state.game_journal.wake_sync();
         Ok(())
     })
     .await
@@ -91,7 +91,7 @@ pub(crate) fn start_playing(state: &AppState, key: &str) -> Res<()> {
         cache::db::start_playing(conn, &keys, crate::library::unix_now()).map_err(Msg::from)
     })?;
     if moved {
-        state.game_journal.wake_statuses();
+        state.game_journal.wake_sync();
     }
     Ok(())
 }

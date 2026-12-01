@@ -10,6 +10,7 @@ pub mod client;
 pub mod statuses;
 #[cfg(test)]
 mod testing;
+pub mod writing;
 
 use std::fmt;
 use std::future::Future;
@@ -184,6 +185,7 @@ pub struct Session<S> {
     late: AtomicUsize,
     drained: tokio::sync::Notify,
     statuses: statuses::Memory,
+    writing: writing::Memory,
 }
 
 impl<S: CredentialStore> Session<S> {
@@ -206,6 +208,7 @@ impl<S: CredentialStore> Session<S> {
             late: AtomicUsize::new(0),
             drained: tokio::sync::Notify::new(),
             statuses: statuses::Memory::default(),
+            writing: writing::Memory::default(),
         }
     }
 
@@ -696,7 +699,7 @@ impl<S: CredentialStore> Session<S> {
                 })
                 .await;
                 // The status sync waits for the profile, which names the account.
-                self.wake_statuses();
+                self.wake_sync();
             }
             Err(ApiError::Unauthorized) => {
                 if let Err(e) = self.run(move |s| s.lose(generation)).await {

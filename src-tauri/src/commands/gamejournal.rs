@@ -29,7 +29,7 @@ pub struct GameJournalView {
     pub(super) attention: bool,
     /// The keyring can't be read, or refused to forget a session Game Journal ended.
     pub(super) error: Option<Msg>,
-    /// When play statuses last synced with this log-in, in Unix seconds.
+    /// When a sync with this log-in last completed with nothing left over, in Unix seconds.
     pub(super) synced: Option<i64>,
 }
 
@@ -149,7 +149,7 @@ pub async fn game_journal_log_in(
         },
     );
     publish(&app, log_in).await?;
-    app.state::<AppState>().game_journal.wake_statuses();
+    app.state::<AppState>().game_journal.wake_sync();
     view_now(app).await
 }
 
@@ -189,7 +189,7 @@ pub async fn game_journal_log_out(app: AppHandle) -> Res<()> {
     publish(&app, session.log_out()).await
 }
 
-/// When play statuses last synced, if a sync completed since Guild started; reads neither the keyring nor the server.
+/// When a sync last completed, if one did since Guild started; reads neither the keyring nor the server.
 #[tauri::command]
 #[specta::specta]
 pub fn game_journal_synced(app: AppHandle) -> Option<i64> {
@@ -203,15 +203,15 @@ pub async fn game_journal_dismiss(app: AppHandle) {
     publish(&app, blocking(move || session.dismiss())).await;
 }
 
-/// The first status sync waits this long after start, so the start-up scans come first.
+/// The first sync waits this long after start, so the start-up scans come first.
 const SYNC_AFTER_START: Duration = Duration::from_secs(10);
-/// Status changes this close together go up in one sync.
+/// Changes this close together go up in one sync.
 const SYNC_SETTLE: Duration = Duration::from_secs(3);
 const SYNC_EVERY: Duration = Duration::from_secs(15 * 60);
 
-/// Syncs play statuses with Game Journal while logged in: after start, after a status change and every 15 minutes,
-/// one sync at a time. Never during the scroll benchmark.
-pub(super) fn start_status_sync(app: &AppHandle) {
+/// Syncs play statuses, journal entries and reviews with Game Journal while logged in: after start, after a change here
+/// and every 15 minutes, one sync at a time. Never during the scroll benchmark.
+pub(super) fn start_sync(app: &AppHandle) {
     static STARTED: AtomicBool = AtomicBool::new(false);
     if super::library::bench_speed().is_some() || STARTED.swap(true, Ordering::SeqCst) {
         return;
@@ -221,7 +221,7 @@ pub(super) fn start_status_sync(app: &AppHandle) {
         let session = app.state::<AppState>().game_journal.clone();
         tokio::time::sleep(SYNC_AFTER_START).await;
         loop {
-            sync_statuses(&app).await;
+            sync(&app).await;
             tokio::select! {
                 () = tokio::time::sleep(SYNC_EVERY) => {}
                 () = session.woken() => {
@@ -232,7 +232,7 @@ pub(super) fn start_status_sync(app: &AppHandle) {
     });
 }
 
-async fn sync_statuses(app: &AppHandle) {
+async fn sync(app: &AppHandle) {
     let state = app.state::<AppState>();
     let session = state.game_journal.clone();
     // Logged out: no keyring read and no copy of the library.
@@ -270,7 +270,7 @@ async fn sync_statuses(app: &AppHandle) {
             })
         })
     };
-    if publish(app, session.sync_statuses(cards, still)).await > 0 {
+    if publish(app, session.sync(cards, still)).await > 0 {
         let app = app.clone();
         let reread = blocking(move || super::lists::reread(&app.state::<AppState>())).await;
         if let Err(e) = reread {

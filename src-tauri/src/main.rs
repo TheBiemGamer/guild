@@ -151,6 +151,7 @@ fn bindings() -> tauri_specta::Builder<tauri::Wry> {
             commands::journal::delete_journal_entry,
             commands::journal::save_review,
             commands::journal::delete_review,
+            commands::journal::keep_version,
             commands::settings::epic_log_in,
             commands::settings::dismiss_epic_notice,
             commands::settings::epic_log_out,

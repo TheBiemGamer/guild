@@ -239,6 +239,66 @@ pub struct ItemError {
     pub retry_after: Option<u64>,
 }
 
+/// A journal entry or review from `/api/v1`, or its tombstone. One shape for both; the fields of the other kind are
+/// absent. Unknown fields (`position`) are ignored.
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Record {
+    pub id: String,
+    pub game_id: String,
+    pub copy_keys: Vec<String>,
+    pub title: Option<String>,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub played_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_minutes: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mood: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spoiler_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contains_spoilers: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    pub visibility: String,
+    pub edited_at: String,
+    pub revision: i64,
+    pub deleted_at: Option<String>,
+}
+
+/// A page of the journal or reviews feed.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordPage {
+    #[serde(alias = "entries", alias = "reviews")]
+    pub records: Vec<Record>,
+    pub cursor: String,
+    pub has_more: bool,
+}
+
+/// Why a journal or review write didn't land.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Refusal {
+    /// `409`: the stored record (or its tombstone) moved on; `None` when the answer didn't carry it.
+    Conflict(Option<Box<Record>>),
+    /// `429` with reason `new_games_per_day`: the account's new-game budget is spent until `Retry-After`.
+    NewGames(Option<u64>),
+    Api(ApiError),
+}
+
+impl From<ApiError> for Refusal {
+    fn from(e: ApiError) -> Self {
+        Self::Api(e)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Poll {
     Approved(Token),
@@ -382,6 +442,79 @@ impl Client {
             .json()
             .await
             .map_err(|_| ApiError::BadAnswer)
+    }
+
+    /// One page of the journal (`/api/v1/journal`) or reviews feed, from `since` (a cursor) or a full pull.
+    pub async fn records(&self, path: &str, since: Option<&str>) -> Result<RecordPage, ApiError> {
+        let mut url = self.url(path);
+        if let Some(since) = since {
+            url.query_pairs_mut().append_pair("since", since);
+        }
+        self.send(self.http.get(url))
+            .await?
+            .json()
+            .await
+            .map_err(|_| ApiError::BadAnswer)
+    }
+
+    /// A journal or review `PUT` or `DELETE` (`path` with its query), the body sent as it is; answers the record.
+    pub async fn write(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&str>,
+    ) -> Result<Record, Refusal> {
+        #[derive(Deserialize)]
+        struct Answer {
+            #[serde(alias = "entry", alias = "review")]
+            record: Record,
+        }
+        #[derive(Deserialize)]
+        struct Refused {
+            error: Option<Reason>,
+            current: Option<Box<Record>>,
+        }
+        #[derive(Deserialize)]
+        struct Reason {
+            reason: Option<String>,
+        }
+        let url = self
+            .server
+            .join(path)
+            .map_err(|_| Refusal::Api(ApiError::BadAnswer))?;
+        let mut request = self.http.request(method, url);
+        if let Some(body) = body {
+            request = request
+                .header(CONTENT_TYPE, "application/json")
+                .body(body.to_string());
+        }
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token.expose());
+        }
+        let response = request.send().await.map_err(|_| ApiError::Unreachable)?;
+        let status = response.status();
+        if status.is_success() {
+            let answer: Answer = response.json().await.map_err(|_| ApiError::BadAnswer)?;
+            return Ok(answer.record);
+        }
+        if status.is_redirection() {
+            return Err(ApiError::BadAnswer.into());
+        }
+        let wait = retry_after(response.headers());
+        let bytes = response.bytes().await.unwrap_or_default();
+        let error = api_error(status, &bytes, wait);
+        let refused = serde_json::from_slice::<Refused>(&bytes).ok();
+        Err(match error {
+            ApiError::Conflict => Refusal::Conflict(refused.and_then(|r| r.current)),
+            ApiError::RateLimited { retry_after }
+                if refused
+                    .and_then(|r| r.error?.reason)
+                    .is_some_and(|r| r == "new_games_per_day") =>
+            {
+                Refusal::NewGames(retry_after)
+            }
+            e => Refusal::Api(e),
+        })
     }
 
     /// Where to fetch an avatar: this server, or a known avatar host over https, never with credentials in it.

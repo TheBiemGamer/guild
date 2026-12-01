@@ -9,6 +9,7 @@ use tauri::{AppHandle, Manager};
 use super::lists::copy_keys;
 use super::{AppState, Res, blocking, open_db};
 use crate::cache::journal::{self, EntryFields, JournalView, ReviewFields};
+use crate::gamejournal::writing::{self, KeepSide, Kind};
 use crate::library::Error;
 use crate::msg::Msg;
 
@@ -18,7 +19,8 @@ fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-/// Runs `f` on the card with this key (its copy keys, target first), then reads its tab.
+/// Runs `f` on the card with this key (its copy keys, target first), then reads its tab. A change wakes the Game
+/// Journal sync.
 async fn on_card(
     app: AppHandle,
     key: String,
@@ -29,6 +31,7 @@ async fn on_card(
         let keys = copy_keys(&state, &key)?;
         let conn = open_db(&state).ok_or(msg!(noDb))?;
         f(&conn, &keys).map_err(Msg::from)?;
+        state.game_journal.wake_sync();
         journal::view(&conn, &keys).map_err(Msg::from)
     })
     .await
@@ -37,7 +40,13 @@ async fn on_card(
 #[tauri::command]
 #[specta::specta]
 pub async fn journal(app: AppHandle, key: String) -> Res<JournalView> {
-    on_card(app, key, |_, _| Ok(())).await
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let keys = copy_keys(&state, &key)?;
+        let conn = open_db(&state).ok_or(msg!(noDb))?;
+        journal::view(&conn, &keys).map_err(Msg::from)
+    })
+    .await
 }
 
 /// A new entry when `id` is null, else an edit of that entry.
@@ -84,6 +93,23 @@ pub async fn save_review(
 pub async fn delete_review(app: AppHandle, key: String, id: String) -> Res<JournalView> {
     on_card(app, key, move |conn, keys| {
         journal::delete_review(conn, keys, &id, now_ms())
+    })
+    .await
+}
+
+/// Settles a conflict on the card's entry (or, with `review`, its review) `id` by keeping one side.
+#[tauri::command]
+#[specta::specta]
+pub async fn keep_version(
+    app: AppHandle,
+    key: String,
+    id: String,
+    review: bool,
+    keep: KeepSide,
+) -> Res<JournalView> {
+    let kind = if review { Kind::Review } else { Kind::Journal };
+    on_card(app, key, move |conn, keys| {
+        writing::resolve(conn, kind, keys, &id, keep)
     })
     .await
 }

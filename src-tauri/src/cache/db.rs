@@ -165,6 +165,18 @@ const STEPS: &[&str] = &[
         dirty INTEGER NOT NULL DEFAULT 1
     );
     CREATE INDEX reviews_key ON reviews (key);",
+    // 9: Game Journal sync of journal entries and reviews (`gamejournal::writing`). Per row: the account it belongs to
+    // once sent or pulled (NULL: never synced, so it goes to the next account logged in), its game there, the exact
+    // write sent and not yet acknowledged (sent again as is), and Game Journal's version while the owner hasn't chosen
+    // between it and this PC's.
+    "ALTER TABLE journal_entries ADD COLUMN scope TEXT;
+    ALTER TABLE journal_entries ADD COLUMN game_id TEXT;
+    ALTER TABLE journal_entries ADD COLUMN sent TEXT;
+    ALTER TABLE journal_entries ADD COLUMN conflict TEXT;
+    ALTER TABLE reviews ADD COLUMN scope TEXT;
+    ALTER TABLE reviews ADD COLUMN game_id TEXT;
+    ALTER TABLE reviews ADD COLUMN sent TEXT;
+    ALTER TABLE reviews ADD COLUMN conflict TEXT;",
 ];
 
 /// Opens the database and brings its schema up to date. Every connection goes through here.
@@ -1435,7 +1447,11 @@ mod tests {
                 "edited_at",
                 "revision",
                 "deleted_at",
-                "dirty"
+                "dirty",
+                "scope",
+                "game_id",
+                "sent",
+                "conflict"
             ]
         );
         assert_eq!(
@@ -1453,9 +1469,54 @@ mod tests {
                 "edited_at",
                 "revision",
                 "deleted_at",
-                "dirty"
+                "dirty",
+                "scope",
+                "game_id",
+                "sent",
+                "conflict"
             ]
         );
+    }
+
+    #[test]
+    fn step_eight_file_gets_writing_sync_and_keeps_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("library.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for step in &STEPS[..8] {
+                conn.execute_batch(step).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 8).unwrap();
+            conn.execute(
+                "INSERT INTO journal_entries (id, key, body, written_at, edited_at) VALUES ('e1', 'steam-1', 'x', 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO reviews (id, key, body, edited_at, revision, dirty) VALUES ('r1', 'steam-1', 'y', 1, 2, 0)",
+                [],
+            )
+            .unwrap();
+        }
+        let conn = open(&path).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), STEPS.len());
+        let entry: (String, i64, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT body, dirty, scope, sent FROM journal_entries WHERE id = 'e1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(entry, ("x".into(), 1, None, None));
+        let review: (i64, i64, Option<String>) = conn
+            .query_row(
+                "SELECT revision, dirty, conflict FROM reviews WHERE id = 'r1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(review, (2, 0, None));
     }
 
     #[test]

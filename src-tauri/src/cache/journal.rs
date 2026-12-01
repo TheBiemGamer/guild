@@ -5,6 +5,7 @@
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 
+use crate::gamejournal::client::Record;
 use crate::library::Error;
 use crate::msg::Msg;
 
@@ -30,14 +31,14 @@ macro_rules! stored_enum {
         }
 
         impl $name {
-            fn as_str(self) -> &'static str {
+            pub(crate) fn as_str(self) -> &'static str {
                 match self {
                     Self::$first => $first_text,
                     $(Self::$variant => $text,)*
                 }
             }
 
-            fn parse(s: &str) -> Self {
+            pub(crate) fn parse(s: &str) -> Self {
                 match s {
                     $($text => Self::$variant,)*
                     _ => Self::$first,
@@ -76,6 +77,25 @@ pub struct JournalEntry {
     pub written_at: i64,
     /// Unix ms.
     pub edited_at: i64,
+    /// Deleted on this PC; shown only while in conflict.
+    pub deleted: bool,
+    pub conflict: Option<SyncConflict>,
+}
+
+/// Changed on this PC and on Game Journal: Game Journal's side, until the owner keeps one.
+#[derive(Debug, Clone, PartialEq, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncConflict {
+    /// Game Journal's version; none when it was deleted there.
+    pub theirs: Option<Theirs>,
+    /// When Game Journal's version was edited or deleted, in unix ms; unknown once it is gone for good.
+    pub edited_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, specta::Type)]
+pub struct Theirs {
+    pub title: Option<String>,
+    pub body: String,
 }
 
 #[derive(Debug, Clone, Deserialize, specta::Type)]
@@ -106,6 +126,9 @@ pub struct Review {
     pub published_at: Option<i64>,
     /// Unix ms.
     pub edited_at: i64,
+    /// Deleted on this PC; shown only while in conflict.
+    pub deleted: bool,
+    pub conflict: Option<SyncConflict>,
 }
 
 #[derive(Debug, Clone, Deserialize, specta::Type)]
@@ -203,7 +226,7 @@ fn rating(r: Option<f64>) -> Result<Option<f64>, Msg> {
 
 /// A lowercase UUID v4. SQLite's `randomblob` is seeded by the OS layer, which is enough for ids that only need to be
 /// unique, without adding a crate.
-fn new_id(conn: &Connection) -> rusqlite::Result<String> {
+pub(crate) fn new_id(conn: &Connection) -> rusqlite::Result<String> {
     let mut b: Vec<u8> = conn.query_row("SELECT randomblob(16)", [], |r| r.get(0))?;
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
@@ -236,18 +259,16 @@ fn live(
     .optional()
 }
 
-/// A row Game Journal never acknowledged has nothing to delete there, so it goes at once; others keep a tombstone
-/// until sync sends the delete.
-fn delete(
-    conn: &Connection,
-    table: &'static str,
-    id: &str,
-    revision: Option<i64>,
-    now_ms: i64,
-) -> rusqlite::Result<()> {
-    if revision.is_none() {
-        conn.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id])?;
-    } else {
+/// A row Game Journal has never seen (never acknowledged, never sent, no conflict) goes at once; others keep a
+/// tombstone until sync sends the delete.
+fn delete(conn: &Connection, table: &'static str, id: &str, now_ms: i64) -> rusqlite::Result<()> {
+    let gone = conn.execute(
+        &format!(
+            "DELETE FROM {table} WHERE id = ?1 AND revision IS NULL AND sent IS NULL AND conflict IS NULL"
+        ),
+        [id],
+    )?;
+    if gone == 0 {
         conn.execute(
             &format!("UPDATE {table} SET deleted_at = ?2, edited_at = ?2, dirty = 1 WHERE id = ?1"),
             params![id, now_ms],
@@ -256,18 +277,51 @@ fn delete(
     Ok(())
 }
 
+/// A time from Game Journal in unix ms.
+pub(crate) fn ms(iso: &str) -> Option<i64> {
+    Some(iso.parse::<jiff::Timestamp>().ok()?.as_millisecond())
+}
+
+/// The `conflict` column: Game Journal's record, or JSON `null` once it is gone there for good.
+fn conflict(json: Option<String>) -> Option<SyncConflict> {
+    let theirs: Option<Record> = serde_json::from_str(&json?).ok()?;
+    Some(match theirs {
+        Some(r) if r.deleted_at.is_none() => SyncConflict {
+            edited_at: ms(&r.edited_at),
+            theirs: Some(Theirs {
+                title: r.title,
+                body: r.body,
+            }),
+        },
+        Some(r) => SyncConflict {
+            edited_at: r.deleted_at.as_deref().and_then(ms),
+            theirs: None,
+        },
+        None => SyncConflict {
+            edited_at: None,
+            theirs: None,
+        },
+    })
+}
+
 fn entry_row(r: &Row) -> rusqlite::Result<JournalEntry> {
+    entry_row_at(r, 0)
+}
+
+fn entry_row_at(r: &Row, at: usize) -> rusqlite::Result<JournalEntry> {
     Ok(JournalEntry {
-        id: r.get(0)?,
-        title: r.get(1)?,
-        body: r.get(2)?,
-        played_at: r.get(3)?,
-        duration_minutes: r.get(4)?,
-        mood: r.get(5)?,
-        spoiler_level: SpoilerLevel::parse(&r.get::<_, String>(6)?),
-        visibility: Visibility::parse(&r.get::<_, String>(7)?),
-        written_at: r.get(8)?,
-        edited_at: r.get(9)?,
+        id: r.get(at)?,
+        title: r.get(at + 1)?,
+        body: r.get(at + 2)?,
+        played_at: r.get(at + 3)?,
+        duration_minutes: r.get(at + 4)?,
+        mood: r.get(at + 5)?,
+        spoiler_level: SpoilerLevel::parse(&r.get::<_, String>(at + 6)?),
+        visibility: Visibility::parse(&r.get::<_, String>(at + 7)?),
+        written_at: r.get(at + 8)?,
+        edited_at: r.get(at + 9)?,
+        deleted: r.get::<_, Option<i64>>(at + 10)?.is_some(),
+        conflict: conflict(r.get(at + 11)?),
     })
 }
 
@@ -284,16 +338,135 @@ fn review_row(r: &Row) -> rusqlite::Result<(String, Review)> {
             status: ReviewStatus::parse(&r.get::<_, String>(7)?),
             published_at: r.get(8)?,
             edited_at: r.get(9)?,
+            deleted: r.get::<_, Option<i64>>(10)?.is_some(),
+            conflict: conflict(r.get(11)?),
         },
     ))
+}
+
+const ENTRY_COLUMNS: &str = "id, title, body, played_at, duration_minutes, mood, spoiler_level, visibility, \
+    written_at, edited_at, deleted_at, conflict";
+const REVIEW_COLUMNS: &str = "key, id, title, body, rating, contains_spoilers, visibility, status, published_at, \
+    edited_at, deleted_at, conflict";
+
+/// An entry by id, a tombstone too, with its key.
+pub(crate) fn entry(
+    conn: &Connection,
+    id: &str,
+) -> rusqlite::Result<Option<(String, JournalEntry)>> {
+    conn.query_row(
+        &format!("SELECT key, {ENTRY_COLUMNS} FROM journal_entries WHERE id = ?1"),
+        [id],
+        |r| {
+            let key = r.get(0)?;
+            Ok((key, entry_row_at(r, 1)?))
+        },
+    )
+    .optional()
+}
+
+/// A review by id, a tombstone too, with its key.
+pub(crate) fn review(conn: &Connection, id: &str) -> rusqlite::Result<Option<(String, Review)>> {
+    conn.query_row(
+        &format!("SELECT {REVIEW_COLUMNS} FROM reviews WHERE id = ?1"),
+        [id],
+        review_row,
+    )
+    .optional()
+}
+
+/// Stores Game Journal's entry on `key` as agreed (nothing left to send), for the account `scope`.
+pub(crate) fn store_entry(
+    conn: &Connection,
+    r: &Record,
+    key: &str,
+    scope: Option<&str>,
+) -> Result<(), Error> {
+    let (Some(written), Some(edited)) = (r.written_at.as_deref().and_then(ms), ms(&r.edited_at))
+    else {
+        return Err(Error::Msg(msg!(gameJournalBadAnswer)));
+    };
+    let played = r
+        .played_at
+        .as_deref()
+        .and_then(ms)
+        .map(|p| p.div_euclid(1000) - p.div_euclid(1000).rem_euclid(DAY));
+    let lower = |s: Option<&str>| s.unwrap_or_default().to_ascii_lowercase();
+    conn.execute(
+        "INSERT INTO journal_entries (id, key, title, body, played_at, duration_minutes, mood, spoiler_level,
+            visibility, written_at, edited_at, revision, deleted_at, dirty, scope, game_id, sent, conflict)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, 0, ?13, ?14, NULL, NULL)
+        ON CONFLICT(id) DO UPDATE SET key = excluded.key, title = excluded.title, body = excluded.body,
+            played_at = excluded.played_at, duration_minutes = excluded.duration_minutes, mood = excluded.mood,
+            spoiler_level = excluded.spoiler_level, visibility = excluded.visibility,
+            written_at = excluded.written_at, edited_at = excluded.edited_at, revision = excluded.revision,
+            deleted_at = NULL, dirty = 0, scope = excluded.scope, game_id = excluded.game_id, sent = NULL,
+            conflict = NULL",
+        params![
+            r.id,
+            key,
+            r.title,
+            r.body,
+            played,
+            r.duration_minutes,
+            r.mood,
+            SpoilerLevel::parse(&lower(r.spoiler_level.as_deref())).as_str(),
+            Visibility::parse(&lower(Some(&r.visibility))).as_str(),
+            written,
+            edited,
+            r.revision,
+            scope,
+            r.game_id
+        ],
+    )?;
+    Ok(())
+}
+
+/// Stores Game Journal's review on `key` as agreed (nothing left to send), for the account `scope`.
+pub(crate) fn store_review(
+    conn: &Connection,
+    r: &Record,
+    key: &str,
+    scope: Option<&str>,
+) -> Result<(), Error> {
+    let Some(edited) = ms(&r.edited_at) else {
+        return Err(Error::Msg(msg!(gameJournalBadAnswer)));
+    };
+    let lower = |s: Option<&str>| s.unwrap_or_default().to_ascii_lowercase();
+    conn.execute(
+        "INSERT INTO reviews (id, key, title, body, rating, contains_spoilers, visibility, status, published_at,
+            edited_at, revision, deleted_at, dirty, scope, game_id, sent, conflict)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, 0, ?12, ?13, NULL, NULL)
+        ON CONFLICT(id) DO UPDATE SET key = excluded.key, title = excluded.title, body = excluded.body,
+            rating = excluded.rating, contains_spoilers = excluded.contains_spoilers,
+            visibility = excluded.visibility, status = excluded.status, published_at = excluded.published_at,
+            edited_at = excluded.edited_at, revision = excluded.revision, deleted_at = NULL, dirty = 0,
+            scope = excluded.scope, game_id = excluded.game_id, sent = NULL, conflict = NULL",
+        params![
+            r.id,
+            key,
+            r.title,
+            r.body,
+            r.rating,
+            r.contains_spoilers.unwrap_or(false),
+            Visibility::parse(&lower(Some(&r.visibility))).as_str(),
+            ReviewStatus::parse(&lower(r.status.as_deref())).as_str(),
+            r.published_at.as_deref().and_then(ms),
+            edited,
+            r.revision,
+            scope,
+            r.game_id
+        ],
+    )?;
+    Ok(())
 }
 
 /// The Journal tab of the card with these copy keys, its target key first.
 pub fn view(conn: &Connection, keys: &[String]) -> Result<JournalView, Error> {
     let entries = conn
         .prepare(&format!(
-            "SELECT id, title, body, played_at, duration_minutes, mood, spoiler_level, visibility, written_at, edited_at
-            FROM journal_entries WHERE deleted_at IS NULL AND key IN ({})
+            "SELECT {ENTRY_COLUMNS}
+            FROM journal_entries WHERE (deleted_at IS NULL OR conflict IS NOT NULL) AND key IN ({})
             ORDER BY coalesce(played_at, written_at / 1000 - (written_at / 1000) % 86400) DESC, written_at DESC",
             marks(keys.len())
         ))?
@@ -303,8 +476,8 @@ pub fn view(conn: &Connection, keys: &[String]) -> Result<JournalView, Error> {
     let mut others = Vec::new();
     let rows = conn
         .prepare(&format!(
-            "SELECT key, id, title, body, rating, contains_spoilers, visibility, status, published_at, edited_at
-            FROM reviews WHERE deleted_at IS NULL AND key IN ({}) ORDER BY edited_at DESC",
+            "SELECT {REVIEW_COLUMNS}
+            FROM reviews WHERE (deleted_at IS NULL OR conflict IS NOT NULL) AND key IN ({}) ORDER BY edited_at DESC",
             marks(keys.len())
         ))?
         .query_map(params_from_iter(keys), review_row)?
@@ -384,9 +557,7 @@ pub fn delete_entry(
     now_ms: i64,
 ) -> Result<(), Error> {
     match live(conn, "journal_entries", id)? {
-        Some((key, revision)) if keys.contains(&key) => {
-            Ok(delete(conn, "journal_entries", id, revision, now_ms)?)
-        }
+        Some((key, _)) if keys.contains(&key) => Ok(delete(conn, "journal_entries", id, now_ms)?),
         _ => Err(msg!(journalEntryGone).into()),
     }
 }
@@ -467,9 +638,7 @@ pub fn delete_review(
     now_ms: i64,
 ) -> Result<(), Error> {
     match live(conn, "reviews", id)? {
-        Some((key, revision)) if key == keys[0] => {
-            Ok(delete(conn, "reviews", id, revision, now_ms)?)
-        }
+        Some((key, _)) if key == keys[0] => Ok(delete(conn, "reviews", id, now_ms)?),
         _ => Err(msg!(reviewGone).into()),
     }
 }

@@ -324,7 +324,7 @@ pub async fn load_cache(app: AppHandle) -> Res<ViewPrefs> {
         super::game::restore_queue(&app, &conn);
         refresh_owned(app.clone(), false);
         fill_twins(app.clone());
-        super::gamejournal::start_status_sync(&app);
+        super::gamejournal::start_sync(&app);
         let saved = settings::load(&conn);
         let updated_to = settings::take_updated(&conn, &app.package_info().version.to_string());
         Ok(ViewPrefs {
@@ -432,7 +432,7 @@ pub(crate) fn fill_twins(app: AppHandle) {
                         // The next poll tells the UI to re-ask the library.
                         s.library_changed = true;
                         // Cards may have merged: their copy keys go to Game Journal.
-                        state.game_journal.wake_statuses();
+                        state.game_journal.wake_sync();
                     }
                 }
                 Err(e) => {
