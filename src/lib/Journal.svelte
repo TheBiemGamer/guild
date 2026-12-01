@@ -195,7 +195,6 @@
   }
 
   function askDelete(id: string) {
-    entry = review = null
     confirming = id
     focus('.confirm .keep')
   }
@@ -330,7 +329,8 @@
             <article class="item" aria-label={e.title ?? entryMeta(e)}>
               <div class="meta">
                 <span>{entryMeta(e)}</span>
-                {@render more(e.id, t('journal.entryActions'), () => editEntry(e))}
+                <!-- Hidden while an entry is being written, so nothing replaces its text unasked. -->
+                {#if !entry}{@render more(e.id, t('journal.entryActions'), () => editEntry(e))}{/if}
               </div>
               {#if e.title}<h3>{e.title}</h3>{/if}
               {#if e.spoilerLevel === 'major' && !shown[e.id]}
@@ -554,11 +554,13 @@
     border-top: 1px solid var(--glass-line);
   }
 
+  /* As tall as the ⋯ button, so rows don't move while it is hidden. */
   .meta {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+    min-height: 24px;
     font-size: 13px;
     color: var(--text-3);
     font-variant-numeric: tabular-nums;
