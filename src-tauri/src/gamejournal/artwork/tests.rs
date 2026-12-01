@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::gamejournal::client::Me;
-use crate::gamejournal::testing::{closed_port, reply, serve_on};
+use crate::gamejournal::testing::{closed_port, reply, serve, serve_on};
 use crate::gamejournal::tests::{Test, logged_in, session, unauthorized};
 
 struct Setup {
@@ -215,5 +215,30 @@ fn a_pick_that_cant_load_falls_back_to_the_store_art_of_its_slot() {
     let images = slot(&picks, "steam-1", "cover", &store);
     let http = reqwest::Client::new();
     let found = tauri::async_runtime::block_on(resolve(&images, &http, &dir.path().join("art")));
+    assert_eq!(found, Some(local));
+}
+
+#[test]
+fn a_pick_that_answers_with_a_web_page_falls_back_to_the_store_art() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("library_hero.jpg");
+    std::fs::write(&local, b"x").unwrap();
+    let store = Image {
+        path: Some(local.clone()),
+        url: None,
+    };
+    let (origin, server) = serve(vec![reply("200 OK", "", "<html>gone</html>")]);
+    let mut picks = Picks::new();
+    picks.insert(
+        "steam-1".into(),
+        Pick {
+            cover: None,
+            hero: Some(format!("{origin}/hero.png")),
+        },
+    );
+    let images = slot(&picks, "steam-1", "hero", &store);
+    let http = reqwest::Client::new();
+    let found = tauri::async_runtime::block_on(resolve(&images, &http, &dir.path().join("art")));
+    server.join().unwrap();
     assert_eq!(found, Some(local));
 }

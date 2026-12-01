@@ -111,11 +111,23 @@ pub async fn resolve(
     dir: &Path,
 ) -> Option<PathBuf> {
     for (image, file) in images {
-        if let Some(path) = crate::cache::resolve(image, http, dir.join(file)).await {
-            return Some(path);
+        let Some(path) = crate::cache::resolve(image, http, dir.join(file)).await else {
+            continue;
+        };
+        // A pick URL can answer 200 with a web page; only the header is read, so this stays cheap.
+        if file.starts_with("gj-") && !is_image(&path) {
+            tracing::warn!("art pick {}: not an image", path.display());
+            continue;
         }
+        return Some(path);
     }
     None
+}
+
+fn is_image(path: &Path) -> bool {
+    image::ImageReader::open(path)
+        .and_then(|r| r.with_guessed_format())
+        .is_ok_and(|r| r.format().is_some())
 }
 
 impl<S: CredentialStore> Session<S> {
