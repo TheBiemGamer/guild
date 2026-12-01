@@ -38,6 +38,7 @@ Two things set Guild apart from Playnite, GOG Galaxy and Heroic:
 
 - **Library:** the full Steam library (installed or not) plus Epic, GOG and Amazon libraries and games the player adds. Sort by title, recent play, playtime or length; filter by store and install status; favorites, hidden games and collections.
 - **Merging:** an Epic, GOG or Amazon copy joins a Steam copy only on an exact, one-to-one Steam appid match (from GOG GamesDB). Never on title alone. A duplicate card is acceptable; two different games shown as one is a failure.
+- **Journal and review:** per game, a journal of play sessions and one review, written and kept on the PC without any account. Upload to Game Journal, as an opt-in through its log-in, comes later.
 - **Downloads:** one queue for Epic, GOG and Amazon that can be paused, resumed and reordered.
 - **Game page:** description, screenshots, playtime, last played, how long to beat, store links, and a launcher switcher on the Play button when a game is owned in more than one store.
 - **Privacy:** library, settings and play history stay on the PC. No Guild account, no usage data. Store logins and API keys live in Windows Credential Manager; Steam passwords and Steam Guard codes are never stored.
