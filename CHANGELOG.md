@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.0, 2026-12-01
+
+### New
+
+- Rate a game with up to five stars, in half steps, on its page or from its menu. The score belongs to the game, not to a review, and syncs with Game Journal.
+- When you're logged in to Game Journal, Guild shows the cover and backdrop chosen there instead of the store art.
+
+### Changed
+
+- The Journal tab is simpler. The box for a new entry is always open and takes only text, with switches for Spoilers and Private. Guild fills in the date and the length of the last session Guild started.
+- A review is text with a Spoilers switch and a Published switch. It no longer has its own score.
+
+### Fixed
+
+- On Linux, Update and restart starts the new version instead of doing nothing.
+
 ## 0.3.0, 2026-12-01
 
 ### New
