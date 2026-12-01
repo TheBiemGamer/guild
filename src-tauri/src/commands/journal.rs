@@ -74,7 +74,7 @@ pub async fn save_journal_entry(
     form: EntryForm,
 ) -> Res<JournalView> {
     on_card(app, key, move |conn, keys, w| {
-        let fields = journal::entry_fields(conn, keys, id.as_deref(), &form, w.now_ms / 1000)?;
+        let fields = journal::entry_fields(conn, id.as_deref(), &form)?;
         let edit = id.as_deref().map(|id| (id, seen.unwrap_or(-1)));
         journal::save_entry(conn, keys, edit, &fields, w).map(drop)
     })

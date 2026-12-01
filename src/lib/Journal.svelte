@@ -144,7 +144,7 @@
     run(
       'entry',
       null,
-      () => commands.saveJournalEntry(gameKey, null, null, { ...d, playedAt: localDay(Date.now()) }),
+      () => commands.saveJournalEntry(gameKey, null, null, { ...d, playedAt: localDay(Date.now()), durationMinutes: view?.sessionMinutes ?? null }),
       () => {
         compose = blank()
         composeAsk = false
@@ -159,7 +159,7 @@
     run(
       'entry',
       d.id,
-      () => commands.saveJournalEntry(gameKey, d.id, d.seen, { body: d.body, spoilers: d.spoilers, private: d.private, playedAt: null }),
+      () => commands.saveJournalEntry(gameKey, d.id, d.seen, { body: d.body, spoilers: d.spoilers, private: d.private, playedAt: null, durationMinutes: null }),
       closeEdit,
     )
   }

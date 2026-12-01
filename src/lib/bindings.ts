@@ -482,6 +482,8 @@ export type EntryForm = {
 	private: boolean,
 	/**  A new entry's day played (any time on that day, in unix seconds); an edit keeps its own. */
 	playedAt: number | null,
+	/**  A new entry's time played, as the composer showed it (`JournalView::session_minutes`); an edit keeps its own. */
+	durationMinutes: number | null,
 };
 
 export type Featured = {
@@ -614,8 +616,8 @@ export type JournalView = {
 	/**  Reviews on the card's other keys, shown read-only. */
 	others: Review[],
 	/**
-	 *  The minutes of the last session Guild timed for this card when it ended within `SESSION_WINDOW`; a new entry
-	 *  takes them as its time played.
+	 *  The minutes of the last session Guild timed for this card when it ended within `SESSION_WINDOW`; the composer
+	 *  shows them, and a new entry saves what it showed.
 	 */
 	sessionMinutes: number | null,
 };

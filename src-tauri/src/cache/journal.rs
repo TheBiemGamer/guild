@@ -115,8 +115,8 @@ pub struct Theirs {
     pub status: Option<ReviewStatus>,
 }
 
-#[derive(Debug, Clone, Deserialize, specta::Type)]
-#[serde(rename_all = "camelCase")]
+/// What is stored, after `entry_fields` mapped the form onto it.
+#[derive(Debug, Clone)]
 pub struct EntryFields {
     pub title: Option<String>,
     pub body: String,
@@ -150,8 +150,8 @@ pub struct Review {
     pub version: i64,
 }
 
-#[derive(Debug, Clone, Deserialize, specta::Type)]
-#[serde(rename_all = "camelCase")]
+/// What is stored, after `review_fields` mapped the form onto it.
+#[derive(Debug, Clone)]
 pub struct ReviewFields {
     pub title: Option<String>,
     pub body: String,
@@ -170,6 +170,8 @@ pub struct EntryForm {
     pub private: bool,
     /// A new entry's day played (any time on that day, in unix seconds); an edit keeps its own.
     pub played_at: Option<i64>,
+    /// A new entry's time played, as the composer showed it (`JournalView::session_minutes`); an edit keeps its own.
+    pub duration_minutes: Option<i64>,
 }
 
 /// What the Journal tab's review form sends.
@@ -191,8 +193,8 @@ pub struct JournalView {
     pub review: Option<Review>,
     /// Reviews on the card's other keys, shown read-only.
     pub others: Vec<Review>,
-    /// The minutes of the last session Guild timed for this card when it ended within `SESSION_WINDOW`; a new entry
-    /// takes them as its time played.
+    /// The minutes of the last session Guild timed for this card when it ended within `SESSION_WINDOW`; the composer
+    /// shows them, and a new entry saves what it showed.
     pub session_minutes: Option<i64>,
 }
 
@@ -650,21 +652,18 @@ fn entry_visibility(stored: Visibility, private: bool) -> Visibility {
 }
 
 /// The entry the form saves. An edit of entry `id` keeps what the form doesn't show (title, mood, day and time
-/// played), and its spoiler level and visibility unless the owner flipped that toggle; a new entry takes the last
-/// session timed here (`last_session`).
+/// played), and its spoiler level and visibility unless the owner flipped that toggle.
 pub fn entry_fields(
     conn: &Connection,
-    keys: &[String],
     id: Option<&str>,
     form: &EntryForm,
-    now_s: i64,
 ) -> Result<EntryFields, Error> {
     let Some(id) = id else {
         return Ok(EntryFields {
             title: None,
             body: form.body.clone(),
             played_at: form.played_at,
-            duration_minutes: last_session(conn, keys, now_s)?,
+            duration_minutes: form.duration_minutes,
             mood: None,
             spoiler_level: spoiler_level(SpoilerLevel::None, form.spoilers),
             visibility: entry_visibility(Visibility::Private, form.private),
@@ -1484,6 +1483,7 @@ mod tests {
             spoilers,
             private,
             played_at: Some(1_795_960_000),
+            duration_minutes: Some(80),
         }
     }
 
@@ -1502,7 +1502,7 @@ mod tests {
         };
         let id = save_entry(&conn, &card, None, &full, w(NOW)).unwrap();
         let edit = |f: &EntryForm, now| {
-            let fields = entry_fields(&conn, &card, Some(&id), f, now / 1000).unwrap();
+            let fields = entry_fields(&conn, Some(&id), f).unwrap();
             save_entry(&conn, &card, Some((&id, seen(&conn, &id))), &fields, w(now)).unwrap();
             view(&conn, &card, None).unwrap().entries.remove(0)
         };
@@ -1540,42 +1540,52 @@ mod tests {
             (SpoilerLevel::Major, Visibility::Public)
         );
         assert_eq!(
-            msg_of(
-                entry_fields(&conn, &card, Some("gone"), &form("x", false, true), 0).unwrap_err()
-            ),
+            msg_of(entry_fields(&conn, Some("gone"), &form("x", false, true)).unwrap_err()),
             "journalEntryGone"
         );
     }
 
     #[test]
-    fn a_new_entry_takes_the_last_session_only_when_it_just_ended() {
+    fn the_last_session_counts_only_when_it_just_ended() {
         let (_tmp, conn) = db();
         let card = keys(&["steam-1", "epic-A"]);
         let now = NOW / 1000;
-        let new = |now_s| entry_fields(&conn, &card, None, &form("x", false, true), now_s).unwrap();
-        assert_eq!(new(now).duration_minutes, None);
+        assert_eq!(last_session(&conn, &card, now).unwrap(), None);
         // Ended 13 h ago: too old.
         crate::cache::db::add_session(&conn, "epic-A", now - 13 * 3600 - 600, 600).unwrap();
         assert_eq!(last_session(&conn, &card, now).unwrap(), None);
-        assert_eq!(new(now).duration_minutes, None);
         // 1 h 20 min, ended 2 h ago, on another copy of the card.
         crate::cache::db::add_session(&conn, "steam-1", now - 2 * 3600 - 4800, 4800).unwrap();
         crate::cache::db::add_session(&conn, "gog-9", now - 60, 600).unwrap();
-        let f = new(now);
-        assert_eq!(f.duration_minutes, Some(80));
+        assert_eq!(last_session(&conn, &card, now).unwrap(), Some(80));
+        assert_eq!(last_session(&conn, &card, now + 11 * 3600).unwrap(), None);
+    }
+
+    #[test]
+    fn a_new_entry_saves_the_time_played_the_composer_showed() {
+        let (_tmp, conn) = db();
+        let card = keys(&["steam-1"]);
+        // No session recorded here: the shown time is what is saved, not a fresh lookup.
+        let f = entry_fields(&conn, None, &form("x", false, true)).unwrap();
         assert_eq!(
-            (f.title, f.mood, f.played_at, f.spoiler_level, f.visibility),
+            (
+                f.title.clone(),
+                f.mood.clone(),
+                f.duration_minutes,
+                f.played_at,
+                f.spoiler_level,
+                f.visibility
+            ),
             (
                 None,
                 None,
+                Some(80),
                 Some(1_795_960_000),
                 SpoilerLevel::None,
                 Visibility::Private
             )
         );
-        assert_eq!(new(now + 11 * 3600).duration_minutes, None);
-        let id = save_entry(&conn, &card, None, &new(now), w(NOW)).unwrap();
-        assert_eq!(view(&conn, &card, None).unwrap().entries[0].id, id);
+        save_entry(&conn, &card, None, &f, w(NOW)).unwrap();
         assert_eq!(
             view(&conn, &card, None).unwrap().entries[0].duration_minutes,
             Some(80)

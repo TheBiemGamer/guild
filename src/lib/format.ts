@@ -113,29 +113,11 @@ export function localDay(ms: number): number {
   return Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 1000
 }
 
-/** A day as a date field's value ("2026-11-28"), and back; an empty or broken value is null. */
-export const dayValue = (secs: number) => new Date(secs * 1000).toISOString().slice(0, 10)
-export function fromDayValue(value: string): number | null {
-  const ms = Date.parse(`${value}T00:00:00Z`)
-  return /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(ms) ? ms / 1000 : null
-}
-
 /** When a journal entry or review was edited, in local time: "28 Nov 2026, 14:05". */
 export function editedLabel(ms: number): string {
   const d = new Date(ms)
   const time = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
   return t('date.dayTime', { day: dayLabel(localDay(ms)), time })
-}
-
-/** Played for, in minutes, from its hours and minutes fields: null when both are empty, undefined when one isn't a
- * whole number in range (hours from 0, minutes 0 to 59). */
-export function durationOf(hours: number | null | undefined, minutes: number | null | undefined): number | null | undefined {
-  const empty = (n: number | null | undefined) => n === null || n === undefined || Number.isNaN(n)
-  if (empty(hours) && empty(minutes)) return null
-  const h = empty(hours) ? 0 : hours!
-  const m = empty(minutes) ? 0 : minutes!
-  if (!Number.isInteger(h) || !Number.isInteger(m) || h < 0 || m < 0 || m > 59) return undefined
-  return h * 60 + m
 }
 
 /** A journal entry's meta line: "28 Nov 2026 · 2 h 10 min · tired". The day written stands in for the day played. */

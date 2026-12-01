@@ -244,6 +244,14 @@
     )
   }
 
+  // A session timed here ends with a library reload: the composer's time played follows it.
+  let journalVersion = untrack(() => version)
+  $effect(() => {
+    if (version === journalVersion) return
+    journalVersion = version
+    untrack(rereadJournal)
+  })
+
   let settingsWasOpen = false
   $effect(() => {
     const open = settingsOpen
