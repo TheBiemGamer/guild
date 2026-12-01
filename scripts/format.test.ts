@@ -2,6 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  composerMeta,
   dayLabel,
   durationOf,
   dayValue,
@@ -215,4 +216,6 @@ test('a score is named in stars', () => {
   assert.equal(scoreLabel(null), 'No score')
   assert.equal(starsLabel(2), '1 star')
   assert.equal(starsLabel(1), '0.5 stars')
+  assert.equal(composerMeta(80), 'Today · 1 h 20 min')
+  assert.equal(composerMeta(null), 'Today')
 })

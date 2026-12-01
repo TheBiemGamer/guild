@@ -18,6 +18,8 @@ const DURATION_MAX: i64 = 100_000;
 /// 0001-01-01 UTC: Game Journal reads the day played as `YYYY-MM-DD`, so its year has four digits.
 const FIRST_DAY: i64 = -62_135_596_800;
 const DAY: i64 = 86_400;
+/// How long after a session ends a new entry still takes its time played.
+const SESSION_WINDOW: i64 = 12 * 3600;
 
 /// A text column with a fixed set of values. The first variant is what an unknown stored value reads as.
 macro_rules! stored_enum {
@@ -159,8 +161,29 @@ pub struct ReviewFields {
     pub status: ReviewStatus,
 }
 
+/// What the Journal tab's entry form sends: the text and two toggles.
+#[derive(Debug, Clone, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryForm {
+    pub body: String,
+    pub spoilers: bool,
+    pub private: bool,
+    /// A new entry's day played (any time on that day, in unix seconds); an edit keeps its own.
+    pub played_at: Option<i64>,
+}
+
+/// What the Journal tab's review form sends.
+#[derive(Debug, Clone, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewForm {
+    pub body: String,
+    pub spoilers: bool,
+    pub published: bool,
+}
+
 /// A card's Journal tab.
 #[derive(Debug, Clone, PartialEq, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
 pub struct JournalView {
     /// Newest first by the day played (else the day written), then by when written.
     pub entries: Vec<JournalEntry>,
@@ -168,6 +191,9 @@ pub struct JournalView {
     pub review: Option<Review>,
     /// Reviews on the card's other keys, shown read-only.
     pub others: Vec<Review>,
+    /// The minutes of the last session Guild timed for this card when it ended within `SESSION_WINDOW`; a new entry
+    /// takes them as its time played.
+    pub session_minutes: Option<i64>,
 }
 
 fn utf16_len(s: &str) -> usize {
@@ -581,6 +607,144 @@ pub fn view(conn: &Connection, keys: &[String], scope: Option<&str>) -> Result<J
         entries,
         review,
         others,
+        session_minutes: None,
+    })
+}
+
+/// The minutes of the last play session Guild timed on these copies (`playtime`; Steam's own launches aren't timed
+/// here), when it ended within `SESSION_WINDOW` of `now_s`; none for one shorter than half a minute.
+pub fn last_session(conn: &Connection, keys: &[String], now_s: i64) -> Result<Option<i64>, Error> {
+    let last: Option<(i64, i64)> = conn
+        .query_row(
+            &format!(
+                "SELECT started + seconds, seconds FROM playtime WHERE key IN ({})
+                ORDER BY started + seconds DESC LIMIT 1",
+                marks(keys.len())
+            ),
+            params_from_iter(keys),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(last
+        .filter(|&(ended, _)| (0..=SESSION_WINDOW).contains(&(now_s - ended)))
+        .map(|(_, seconds)| (seconds + 30) / 60)
+        .filter(|&m| m > 0))
+}
+
+/// One spoilers toggle: off is none; on keeps a stored level, and makes an entry without one major.
+fn spoiler_level(stored: SpoilerLevel, on: bool) -> SpoilerLevel {
+    match (on, stored) {
+        (false, _) => SpoilerLevel::None,
+        (true, SpoilerLevel::None) => SpoilerLevel::Major,
+        (true, level) => level,
+    }
+}
+
+/// One Private toggle: on is private; off makes a private one public and keeps unlisted.
+fn entry_visibility(stored: Visibility, private: bool) -> Visibility {
+    match (private, stored) {
+        (true, _) => Visibility::Private,
+        (false, Visibility::Private) => Visibility::Public,
+        (false, v) => v,
+    }
+}
+
+/// The entry the form saves. An edit of entry `id` keeps what the form doesn't show (title, mood, day and time
+/// played), and its spoiler level and visibility unless the owner flipped that toggle; a new entry takes the last
+/// session timed here (`last_session`).
+pub fn entry_fields(
+    conn: &Connection,
+    keys: &[String],
+    id: Option<&str>,
+    form: &EntryForm,
+    now_s: i64,
+) -> Result<EntryFields, Error> {
+    let Some(id) = id else {
+        return Ok(EntryFields {
+            title: None,
+            body: form.body.clone(),
+            played_at: form.played_at,
+            duration_minutes: last_session(conn, keys, now_s)?,
+            mood: None,
+            spoiler_level: spoiler_level(SpoilerLevel::None, form.spoilers),
+            visibility: entry_visibility(Visibility::Private, form.private),
+        });
+    };
+    let stored = conn
+        .query_row(
+            "SELECT title, played_at, duration_minutes, mood, spoiler_level, visibility FROM journal_entries
+            WHERE id = ?1",
+            [id],
+            |r| {
+                Ok(EntryFields {
+                    title: r.get(0)?,
+                    body: form.body.clone(),
+                    played_at: r.get(1)?,
+                    duration_minutes: r.get(2)?,
+                    mood: r.get(3)?,
+                    spoiler_level: SpoilerLevel::parse(&r.get::<_, String>(4)?),
+                    visibility: Visibility::parse(&r.get::<_, String>(5)?),
+                })
+            },
+        )
+        .optional()?
+        .ok_or(msg!(journalEntryGone))?;
+    Ok(EntryFields {
+        spoiler_level: spoiler_level(stored.spoiler_level, form.spoilers),
+        visibility: entry_visibility(stored.visibility, form.private),
+        ..stored
+    })
+}
+
+/// The review the form saves. Its visibility follows a change of the publish choice (published is public, a draft
+/// private) and is kept otherwise; an edit of review `id` keeps its title and old rating, which the form doesn't show.
+pub fn review_fields(
+    conn: &Connection,
+    id: Option<&str>,
+    form: &ReviewForm,
+) -> Result<ReviewFields, Error> {
+    let status = match form.published {
+        true => ReviewStatus::Published,
+        false => ReviewStatus::Draft,
+    };
+    let follows = match status {
+        ReviewStatus::Published => Visibility::Public,
+        ReviewStatus::Draft => Visibility::Private,
+    };
+    let stored = match id {
+        None => None,
+        Some(id) => Some(
+            conn.query_row(
+                "SELECT title, rating, visibility, status FROM reviews WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<f64>>(1)?,
+                        Visibility::parse(&r.get::<_, String>(2)?),
+                        ReviewStatus::parse(&r.get::<_, String>(3)?),
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or(msg!(reviewGone))?,
+        ),
+    };
+    let (title, rating, visibility) = match stored {
+        Some((title, rating, visibility, was)) => (
+            title,
+            rating,
+            if was == status { visibility } else { follows },
+        ),
+        None => (None, None, follows),
+    };
+    Ok(ReviewFields {
+        title,
+        body: form.body.clone(),
+        rating,
+        contains_spoilers: form.spoilers,
+        visibility,
+        status,
     })
 }
 
@@ -1311,6 +1475,166 @@ mod tests {
         assert_eq!(
             view(&conn, &card, None).unwrap().entries[0].played_at,
             Some(day)
+        );
+    }
+
+    fn form(body: &str, spoilers: bool, private: bool) -> EntryForm {
+        EntryForm {
+            body: body.into(),
+            spoilers,
+            private,
+            played_at: Some(1_795_960_000),
+        }
+    }
+
+    #[test]
+    fn an_edit_keeps_what_the_form_does_not_show() {
+        let (_tmp, conn) = db();
+        let card = keys(&["steam-1"]);
+        let full = EntryFields {
+            title: Some("Nameless King".into()),
+            played_at: Some(1_795_000_000),
+            duration_minutes: Some(130),
+            mood: Some("tired".into()),
+            spoiler_level: SpoilerLevel::Minor,
+            visibility: Visibility::Unlisted,
+            ..fields("old")
+        };
+        let id = save_entry(&conn, &card, None, &full, w(NOW)).unwrap();
+        let edit = |f: &EntryForm, now| {
+            let fields = entry_fields(&conn, &card, Some(&id), f, now / 1000).unwrap();
+            save_entry(&conn, &card, Some((&id, seen(&conn, &id))), &fields, w(now)).unwrap();
+            view(&conn, &card, None).unwrap().entries.remove(0)
+        };
+        // Toggles left as shown: Minor and Unlisted stay.
+        let e = edit(&form("new", true, false), NOW + 1);
+        assert_eq!(e.body, "new");
+        assert_eq!(
+            (
+                e.title.as_deref(),
+                e.mood.as_deref(),
+                e.duration_minutes,
+                e.played_at
+            ),
+            (
+                Some("Nameless King"),
+                Some("tired"),
+                Some(130),
+                Some(1_794_960_000)
+            )
+        );
+        assert_eq!(
+            (e.spoiler_level, e.visibility),
+            (SpoilerLevel::Minor, Visibility::Unlisted)
+        );
+        // Flipped: no spoilers, private.
+        let e = edit(&form("new", false, true), NOW + 2);
+        assert_eq!(
+            (e.spoiler_level, e.visibility),
+            (SpoilerLevel::None, Visibility::Private)
+        );
+        assert_eq!(e.title.as_deref(), Some("Nameless King"));
+        let e = edit(&form("new", true, false), NOW + 3);
+        assert_eq!(
+            (e.spoiler_level, e.visibility),
+            (SpoilerLevel::Major, Visibility::Public)
+        );
+        assert_eq!(
+            msg_of(
+                entry_fields(&conn, &card, Some("gone"), &form("x", false, true), 0).unwrap_err()
+            ),
+            "journalEntryGone"
+        );
+    }
+
+    #[test]
+    fn a_new_entry_takes_the_last_session_only_when_it_just_ended() {
+        let (_tmp, conn) = db();
+        let card = keys(&["steam-1", "epic-A"]);
+        let now = NOW / 1000;
+        let new = |now_s| entry_fields(&conn, &card, None, &form("x", false, true), now_s).unwrap();
+        assert_eq!(new(now).duration_minutes, None);
+        // Ended 13 h ago: too old.
+        crate::cache::db::add_session(&conn, "epic-A", now - 13 * 3600 - 600, 600).unwrap();
+        assert_eq!(last_session(&conn, &card, now).unwrap(), None);
+        assert_eq!(new(now).duration_minutes, None);
+        // 1 h 20 min, ended 2 h ago, on another copy of the card.
+        crate::cache::db::add_session(&conn, "steam-1", now - 2 * 3600 - 4800, 4800).unwrap();
+        crate::cache::db::add_session(&conn, "gog-9", now - 60, 600).unwrap();
+        let f = new(now);
+        assert_eq!(f.duration_minutes, Some(80));
+        assert_eq!(
+            (f.title, f.mood, f.played_at, f.spoiler_level, f.visibility),
+            (
+                None,
+                None,
+                Some(1_795_960_000),
+                SpoilerLevel::None,
+                Visibility::Private
+            )
+        );
+        assert_eq!(new(now + 11 * 3600).duration_minutes, None);
+        let id = save_entry(&conn, &card, None, &new(now), w(NOW)).unwrap();
+        assert_eq!(view(&conn, &card, None).unwrap().entries[0].id, id);
+        assert_eq!(
+            view(&conn, &card, None).unwrap().entries[0].duration_minutes,
+            Some(80)
+        );
+    }
+
+    #[test]
+    fn a_review_form_keeps_title_and_rating_and_visibility_follows_publishing() {
+        let (_tmp, conn) = db();
+        let card = keys(&["steam-1"]);
+        let r = |body: &str, published| ReviewForm {
+            body: body.into(),
+            spoilers: true,
+            published,
+        };
+        let f = review_fields(&conn, None, &r("draft", false)).unwrap();
+        assert_eq!(
+            (
+                f.title.as_deref(),
+                f.rating,
+                f.visibility,
+                f.status,
+                f.contains_spoilers
+            ),
+            (None, None, Visibility::Private, ReviewStatus::Draft, true)
+        );
+        let id = save_review(
+            &conn,
+            &card,
+            None,
+            &ReviewFields {
+                title: Some("Old title".into()),
+                rating: Some(8.5),
+                visibility: Visibility::Unlisted,
+                status: ReviewStatus::Published,
+                ..review("old")
+            },
+            w(NOW),
+        )
+        .unwrap();
+        let save = |form: &ReviewForm, now| {
+            let fields = review_fields(&conn, Some(&id), form).unwrap();
+            save_review(&conn, &card, Some((&id, seen(&conn, &id))), &fields, w(now)).unwrap();
+            view(&conn, &card, None).unwrap().review.unwrap()
+        };
+        let kept = save(&r("still published", true), NOW + 1);
+        assert_eq!(
+            (kept.title.as_deref(), kept.rating, kept.visibility),
+            (Some("Old title"), Some(8.5), Visibility::Unlisted)
+        );
+        let draft = save(&r("draft", false), NOW + 2);
+        assert_eq!(
+            (draft.status, draft.visibility),
+            (ReviewStatus::Draft, Visibility::Private)
+        );
+        let published = save(&r("published", true), NOW + 3);
+        assert_eq!(
+            (published.status, published.visibility),
+            (ReviewStatus::Published, Visibility::Public)
         );
     }
 

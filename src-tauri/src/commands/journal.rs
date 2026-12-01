@@ -8,7 +8,7 @@ use tauri::{AppHandle, Manager};
 
 use super::lists::copy_keys;
 use super::{AppState, Res, blocking, open_db};
-use crate::cache::journal::{self, EntryFields, JournalView, ReviewFields, Writer};
+use crate::cache::journal::{self, EntryForm, JournalView, ReviewForm, Writer};
 use crate::gamejournal::writing::{self, KeepSide, Kind};
 use crate::library::Error;
 use crate::msg::Msg;
@@ -37,9 +37,16 @@ async fn on_card(
         };
         f(&conn, &keys, writer).map_err(Msg::from)?;
         state.game_journal.wake_sync();
-        journal::view(&conn, &keys, writer.scope).map_err(Msg::from)
+        tab(&conn, &keys, writer.scope)
     })
     .await
+}
+
+/// The card's tab as the account `scope` sees it, with the session a new entry would take.
+fn tab(conn: &Connection, keys: &[String], scope: Option<&str>) -> Res<JournalView> {
+    let mut view = journal::view(conn, keys, scope)?;
+    view.session_minutes = journal::last_session(conn, keys, now_ms() / 1000)?;
+    Ok(view)
 }
 
 #[tauri::command]
@@ -50,12 +57,13 @@ pub async fn journal(app: AppHandle, key: String) -> Res<JournalView> {
         let keys = copy_keys(&state, &key)?;
         let conn = open_db(&state).ok_or(msg!(noDb))?;
         let scope = state.game_journal.active_scope();
-        journal::view(&conn, &keys, scope.as_deref()).map_err(Msg::from)
+        tab(&conn, &keys, scope.as_deref())
     })
     .await
 }
 
-/// A new entry when `id` is null, else an edit of that entry as the editor showed it (`seen`).
+/// A new entry when `id` is null, else an edit of that entry as the editor showed it (`seen`), keeping what the form
+/// doesn't show (`journal::entry_fields`).
 #[tauri::command]
 #[specta::specta]
 pub async fn save_journal_entry(
@@ -63,9 +71,10 @@ pub async fn save_journal_entry(
     key: String,
     id: Option<String>,
     seen: Option<i64>,
-    fields: EntryFields,
+    form: EntryForm,
 ) -> Res<JournalView> {
     on_card(app, key, move |conn, keys, w| {
+        let fields = journal::entry_fields(conn, keys, id.as_deref(), &form, w.now_ms / 1000)?;
         let edit = id.as_deref().map(|id| (id, seen.unwrap_or(-1)));
         journal::save_entry(conn, keys, edit, &fields, w).map(drop)
     })
@@ -95,9 +104,10 @@ pub async fn save_review(
     key: String,
     id: Option<String>,
     seen: Option<i64>,
-    fields: ReviewFields,
+    form: ReviewForm,
 ) -> Res<JournalView> {
     on_card(app, key, move |conn, keys, w| {
+        let fields = journal::review_fields(conn, id.as_deref(), &form)?;
         let edit = id.as_deref().map(|id| (id, seen.unwrap_or(-1)));
         journal::save_review(conn, keys, edit, &fields, w).map(drop)
     })

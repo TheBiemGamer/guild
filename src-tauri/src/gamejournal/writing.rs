@@ -153,7 +153,7 @@ fn iso_ms(ms: i64) -> String {
 }
 
 /// The fields Guild sends, as Game Journal names them. Fields Guild doesn't have are left out, so Game Journal keeps
-/// them.
+/// them; a review's rating is one (the game's score syncs on its own).
 fn entry_content(e: &JournalEntry) -> Value {
     let day = |s: i64| {
         jiff::Timestamp::from_second(s)
@@ -176,7 +176,6 @@ fn review_content(r: &Review) -> Value {
     json!({
         "title": r.title,
         "body": r.body,
-        "rating": r.rating,
         "containsSpoilers": r.contains_spoilers,
         "visibility": upper(r.visibility.as_str()),
         "status": upper(r.status.as_str()),

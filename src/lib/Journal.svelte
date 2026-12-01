@@ -1,22 +1,10 @@
 <script lang="ts">
-  import { RadioGroup } from 'bits-ui'
   import { tick } from 'svelte'
   import * as api from './api'
-  import {
-    commands,
-    type JournalEntry,
-    type JournalView,
-    type KeepSide,
-    type Review,
-    type Theirs,
-    type ReviewStatus,
-    type SpoilerLevel,
-    type Visibility,
-  } from './bindings'
+  import { commands, type JournalEntry, type JournalView, type KeepSide, type Review, type SpoilerLevel, type Theirs } from './bindings'
   import ActionMenu from './ActionMenu.svelte'
-  import ChoiceMenu from './ChoiceMenu.svelte'
-  import { dayLabel, dayValue, durationOf, editedLabel, entryMeta, fromDayValue, hoursMinutes, localDay } from './format'
-  import { oneDecimal, t } from './i18n'
+  import { composerMeta, dayLabel, editedLabel, entryMeta, hoursMinutes, localDay } from './format'
+  import { t } from './i18n'
 
   let {
     gameKey,
@@ -32,33 +20,18 @@
     onview: (v: JournalView) => void
   } = $props()
 
-  type EntryDraft = {
-    id: string | null
-    /** When the entry being edited was last edited, as shown; the save is refused if it changed since. */
-    seen: number | null
-    title: string
-    body: string
-    day: string
-    hours: number | null
-    minutes: number | null
-    mood: string
-    spoiler: SpoilerLevel
-    visibility: Visibility
-  }
-  type ReviewDraft = {
-    id: string | null
-    seen: number | null
-    rating: number | null
-    title: string
-    body: string
-    spoilers: boolean
-    visibility: Visibility
-    status: ReviewStatus
-  }
+  /** What a form shows: the text and two toggles. Rust keeps every field it doesn't show (`journal::entry_fields`). */
+  type EntryDraft = { body: string; spoilers: boolean; private: boolean }
+  type ReviewDraft = { id: string | null; seen: number | null; body: string; spoilers: boolean; published: boolean }
 
-  let entry = $state<EntryDraft | null>(null)
-  let entryStart = ''
-  let entryAsk = $state(false)
+  const blank = (): EntryDraft => ({ body: '', spoilers: false, private: true })
+  /** The composer for a new entry, always open. */
+  let compose = $state<EntryDraft>(blank())
+  let composeAsk = $state(false)
+  /** The entry being edited in its place, as the tab showed it (`seen`). */
+  let editing = $state<(EntryDraft & { id: string; seen: number }) | null>(null)
+  let editStart = ''
+  let editAsk = $state(false)
   let entryError = $state<string | null>(null)
   let review = $state<ReviewDraft | null>(null)
   let reviewStart = ''
@@ -69,26 +42,26 @@
   let confirming = $state<string | null>(null)
   let menuOpen = $state<Record<string, boolean>>({})
   let shown = $state<Record<string, boolean>>({})
-  let entryVisOpen = $state(false)
-  let reviewVisOpen = $state(false)
   let root = $state<HTMLElement>()
-
-  const visibilities = $derived((['private', 'unlisted', 'public'] as const).map((value) => ({ value, label: t(`journal.visibility.${value}`) })))
-  const spoilerLevels = ['none', 'minor', 'major'] as const
 
   // Another game: drop what was being written for the last one.
   $effect(() => {
     void gameKey
-    entry = review = null
+    compose = blank()
+    editing = review = null
     entryError = reviewError = confirming = null
-    entryAsk = reviewAsk = false
+    composeAsk = editAsk = reviewAsk = false
     shown = {}
   })
 
-  // The item being edited is gone (deleted on Game Journal, or another account's): its text stays as a new one.
+  // The item being edited is gone (deleted on Game Journal, or another account's): its text stays, as a new one.
   $effect(() => {
     if (!view) return
-    if (entry?.id && !view.entries.some((e) => e.id === entry!.id)) entry = { ...entry, id: null, seen: null }
+    if (editing && !view.entries.some((e) => e.id === editing!.id)) {
+      const text = editing.body
+      compose.body = compose.body.trim() ? `${compose.body}\n\n${text}` : text
+      editing = null
+    }
     if (review?.id && view.review?.id !== review.id) review = { ...review, id: null, seen: null }
   })
 
@@ -97,75 +70,38 @@
     root?.querySelector<HTMLElement>(selector)?.focus()
   }
 
-  function newEntry() {
-    entry = {
-      id: null,
-      seen: null,
-      title: '',
-      body: '',
-      day: dayValue(localDay(Date.now())),
-      hours: null,
-      minutes: null,
-      mood: '',
-      spoiler: 'none',
-      visibility: 'private',
-    }
-    open('entry')
-  }
-
   function editEntry(e: JournalEntry) {
-    const d = e.durationMinutes
-    entry = {
-      id: e.id,
-      seen: e.version,
-      title: e.title ?? '',
-      body: e.body,
-      day: e.playedAt === null ? '' : dayValue(e.playedAt),
-      hours: d === null ? null : Math.floor(d / 60),
-      minutes: d === null ? null : d % 60,
-      mood: e.mood ?? '',
-      spoiler: e.spoilerLevel,
-      visibility: e.visibility,
-    }
-    open('entry')
-  }
-
-  function newReview(r: Review | null) {
-    review = r
-      ? {
-          id: r.id,
-          seen: r.version,
-          rating: r.rating,
-          title: r.title ?? '',
-          body: r.body,
-          spoilers: r.containsSpoilers,
-          visibility: r.visibility,
-          status: r.status,
-        }
-      : { id: null, seen: null, rating: null, title: '', body: '', spoilers: false, visibility: 'private', status: 'draft' }
-    open('review')
-  }
-
-  function open(which: 'entry' | 'review') {
     confirming = null
-    if (which === 'entry') {
-      entryStart = JSON.stringify(entry)
-      entryAsk = false
-      entryError = null
-    } else {
-      reviewStart = JSON.stringify(review)
-      reviewAsk = false
-      reviewError = null
-    }
-    focus(`#${which}-${which === 'entry' ? 'title' : 'rating'}`)
+    editing = { id: e.id, seen: e.version, body: e.body, spoilers: e.spoilerLevel !== 'none', private: e.visibility === 'private' }
+    editStart = JSON.stringify(editing)
+    editAsk = false
+    entryError = null
+    focus('#edit-body')
   }
 
-  /** Closes an editor and puts focus back where it was opened from. */
-  function close(which: 'entry' | 'review') {
-    const id = which === 'entry' ? entry?.id : review?.id
-    if (which === 'entry') entry = null
-    else review = null
-    focus(id ? `[data-more="${id}"]` : which === 'entry' ? '#journal-new' : '#review-write')
+  function openReview(r: Review | null) {
+    confirming = null
+    review = r
+      ? { id: r.id, seen: r.version, body: r.body, spoilers: r.containsSpoilers, published: r.status === 'published' }
+      : { id: null, seen: null, body: '', spoilers: false, published: false }
+    reviewStart = JSON.stringify(review)
+    reviewAsk = false
+    reviewError = null
+    focus('#review-body')
+  }
+
+  function closeEdit() {
+    const id = editing?.id
+    editing = null
+    editAsk = false
+    focus(`[data-more="${id}"]`)
+  }
+
+  function closeReview() {
+    const id = review?.id
+    review = null
+    reviewAsk = false
+    focus(id ? `[data-more="${id}"]` : '#review-write')
   }
 
   /** Runs a change of item `id` (null for a new one); a refusal because it changed meanwhile shows its new version. */
@@ -174,6 +110,8 @@
     busy = true
     try {
       onview(await call())
+      if (which === 'entry') entryError = null
+      else reviewError = null
       after()
     } catch (e) {
       if (which === 'entry') entryError = api.message(e)
@@ -192,7 +130,7 @@
       const v = await commands.journal(gameKey)
       onview(v)
       const fresh = which === 'entry' ? v.entries.find((x) => x.id === id) : v.review?.id === id ? v.review : undefined
-      const draft = which === 'entry' ? entry : review
+      const draft = which === 'entry' ? editing : review
       if (fresh && draft?.id === id) draft.seen = fresh.version
       // A delete question asked about the old version; the owner confirms again against the new one.
       if (confirming === id) confirming = null
@@ -201,60 +139,44 @@
     }
   }
 
-  function saveEntry() {
-    const d = entry
-    if (!d) return
-    // Text a number field can't parse ("-", "1e") binds as empty; it must not save as no time played.
-    const unparsed = ['#entry-hours', '#entry-minutes'].some((s) => root?.querySelector<HTMLInputElement>(s)?.validity.badInput)
-    const duration = unparsed ? undefined : durationOf(d.hours, d.minutes)
-    if (duration === undefined) {
-      entryError = t('journal.badDuration')
-      return
-    }
-    entryError = null
+  function saveNew() {
+    const d = compose
     run(
       'entry',
-      d.id,
-      () =>
-        commands.saveJournalEntry(gameKey, d.id, d.seen, {
-          title: d.title,
-          body: d.body,
-          playedAt: fromDayValue(d.day),
-          durationMinutes: duration,
-          mood: d.mood,
-          spoilerLevel: d.spoiler,
-          visibility: d.visibility,
-        }),
-      () => close('entry'),
+      null,
+      () => commands.saveJournalEntry(gameKey, null, null, { ...d, playedAt: localDay(Date.now()) }),
+      () => {
+        compose = blank()
+        composeAsk = false
+        focus('#compose-body')
+      },
     )
   }
 
-  function saveReview(status: ReviewStatus) {
-    const d = review
+  function saveEdit() {
+    const d = editing
     if (!d) return
     run(
-      'review',
+      'entry',
       d.id,
-      () =>
-        commands.saveReview(gameKey, d.id, d.seen, {
-          title: d.title,
-          body: d.body,
-          rating: Number.isFinite(d.rating) ? d.rating : null,
-          containsSpoilers: d.spoilers,
-          visibility: d.visibility,
-          status,
-        }),
-      () => close('review'),
+      () => commands.saveJournalEntry(gameKey, d.id, d.seen, { body: d.body, spoilers: d.spoilers, private: d.private, playedAt: null }),
+      closeEdit,
     )
+  }
+
+  function saveReview() {
+    const d = review
+    if (!d) return
+    run('review', d.id, () => commands.saveReview(gameKey, d.id, d.seen, { body: d.body, spoilers: d.spoilers, published: d.published }), closeReview)
   }
 
   /** The version of the item whose delete is being asked, as it was when the question opened. */
   let confirmingVersion = -1
 
   function askDelete(id: string) {
-    const shown = view?.entries.find((e) => e.id === id) ?? (view?.review?.id === id ? view.review : undefined)
+    const item = view?.entries.find((e) => e.id === id) ?? (view?.review?.id === id ? view.review : undefined)
     confirming = id
-    confirmingVersion = shown?.version ?? -1
+    confirmingVersion = item?.version ?? -1
     focus('.confirm .keep')
   }
 
@@ -266,7 +188,7 @@
       () => (which === 'entry' ? commands.deleteJournalEntry(gameKey, id, seen) : commands.deleteReview(gameKey, id, seen)),
       () => {
         confirming = null
-        focus(which === 'entry' ? '#journal-new' : '#review-write')
+        focus(which === 'entry' ? '#compose-body' : '#review-write')
       },
     )
   }
@@ -276,32 +198,50 @@
     focus(`[data-more="${id}"]`)
   }
 
-  /** Ctrl+Enter saves; Escape closes at once when nothing changed, else asks first. */
-  function keys(e: KeyboardEvent, which: 'entry' | 'review', save: () => void) {
+  type Form = 'compose' | 'edit' | 'review'
+
+  /** Ctrl+Enter saves; Escape leaves at once when nothing changed, else asks first. */
+  function keys(e: KeyboardEvent, form: Form, save: () => void) {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
       e.preventDefault()
       save()
     } else if (e.key === 'Escape') {
       e.preventDefault()
-      leave(which)
+      leave(form)
     }
   }
 
-  function leave(which: 'entry' | 'review') {
-    const changed = which === 'entry' ? JSON.stringify(entry) !== entryStart : JSON.stringify(review) !== reviewStart
-    if (!changed) return close(which)
-    if (which === 'entry') entryAsk = true
-    else reviewAsk = true
-    focus(`#${which}-keep`)
+  function leave(form: Form) {
+    if (form === 'compose') {
+      if (JSON.stringify(compose) === JSON.stringify(blank())) return
+      composeAsk = true
+    } else if (form === 'edit') {
+      if (JSON.stringify(editing) === editStart) return closeEdit()
+      editAsk = true
+    } else {
+      if (JSON.stringify(review) === reviewStart) return closeReview()
+      reviewAsk = true
+    }
+    focus(`#${form}-keep`)
   }
 
-  function keep(which: 'entry' | 'review') {
-    if (which === 'entry') entryAsk = false
+  function discard(form: Form) {
+    if (form === 'compose') {
+      compose = blank()
+      composeAsk = false
+      focus('#compose-body')
+    } else if (form === 'edit') closeEdit()
+    else closeReview()
+  }
+
+  function keep(form: Form) {
+    if (form === 'compose') composeAsk = false
+    else if (form === 'edit') editAsk = false
     else reviewAsk = false
-    focus(`#${which}-body`)
+    focus(`#${form}-body`)
   }
 
-  const visLabel = (v: Visibility) => t(`journal.visibility.${v}`)
+  const visLabel = (v: JournalEntry['visibility']) => t(`journal.visibility.${v}`)
 
   /** The synced fields besides title and text that differ between the two sides, one short line for each. */
   function differences(item: JournalEntry | Review, theirs: Theirs): [string, string] {
@@ -310,7 +250,6 @@
       if (!same) pairs.push([mine, other])
     }
     const spoilerLevel = (l: SpoilerLevel | null) => `${t('journal.spoilers')}: ${t(`journal.spoiler.${l ?? 'none'}`)}`
-    const rating = (r: number | null) => (r === null ? t('review.noRating') : t('review.ratingNamed', { rating: oneDecimal(r) }))
     if ('playedAt' in item) {
       const day = (d: number | null) => (d === null ? t('journal.noDay') : dayLabel(d))
       const time = (m: number | null) => (m === null ? t('journal.noTime') : hoursMinutes(m))
@@ -319,7 +258,6 @@
       add(item.mood === theirs.mood, item.mood ?? t('journal.noMood'), theirs.mood ?? t('journal.noMood'))
       add(item.spoilerLevel === theirs.spoilerLevel, spoilerLevel(item.spoilerLevel), spoilerLevel(theirs.spoilerLevel))
     } else {
-      add(item.rating === theirs.rating, rating(item.rating), rating(theirs.rating))
       add(item.status === theirs.status, t(`review.${item.status}`), t(`review.${theirs.status ?? 'draft'}`))
       const spoilers = (on: boolean | null) => t(on ? 'review.containsSpoilers' : 'review.noSpoilers')
       add(item.containsSpoilers === theirs.containsSpoilers, spoilers(item.containsSpoilers), spoilers(theirs.containsSpoilers))
@@ -333,7 +271,7 @@
       which,
       item.id,
       () => commands.keepVersion(gameKey, item.id, which === 'review', keep, item.conflict?.revision ?? null),
-      () => focus(which === 'entry' ? '#journal-new' : 'section[aria-labelledby="review-heading"] .dots, #review-write'),
+      () => focus(which === 'entry' ? '#compose-body' : 'section[aria-labelledby="review-heading"] .dots, #review-write'),
     )
   }
 </script>
@@ -410,39 +348,50 @@
   </div>
 {/snippet}
 
-{#snippet visMenu(which: 'entry' | 'review', value: Visibility, set: (v: Visibility) => void)}
-  <div class="f">
-    <span class="label" id="{which}-vis-label">{t('journal.visibility')}</span>
-    <ChoiceMenu
-      bind:value={() => value, set}
-      options={visibilities}
-      label={t('journal.visibility')}
-      bind:open={() => (which === 'entry' ? entryVisOpen : reviewVisOpen), (o) => (which === 'entry' ? (entryVisOpen = o) : (reviewVisOpen = o))}
-    >
-      {#snippet trigger({ props })}
-        <button {...props} class="field menu" aria-labelledby="{which}-vis-label {which}-vis-value"
-          ><span id="{which}-vis-value">{visLabel(value)}</span><svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"
-            ><path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.5" /></svg
-          ></button
-        >
-      {/snippet}
-    </ChoiceMenu>
-  </div>
+<!-- A toggle chip: filled with a check while on. -->
+{#snippet toggle(label: string, on: boolean, set: (on: boolean) => void)}
+  <button type="button" class="toggle" aria-pressed={on} onclick={() => set(!on)}>
+    {#if on}<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M5 12l5 5 9-10" /></svg>{/if}
+    {label}
+  </button>
 {/snippet}
 
-{#snippet buttonRow(which: 'entry' | 'review', buttons: { label: string; run: () => void }[])}
-  <div class="act">
-    {#if which === 'entry' ? entryAsk : reviewAsk}
-      <span class="ask">{t('journal.askDiscard')}</span>
-      <button class="danger-text" onclick={() => close(which)}>{t('journal.discard')}</button>
-      <button id="{which}-keep" onclick={() => keep(which)}>{t('journal.keepEditing')}</button>
-    {:else}
-      <button onclick={() => leave(which)}>{t('common.cancel')}</button>
-      {#each buttons as b (b.label)}
-        <button class="glass" disabled={busy} onclick={b.run}>{b.label}</button>
-      {/each}
-    {/if}
-  </div>
+<!-- Save and, for an open editor, Cancel; or the question before throwing away what was written. -->
+{#snippet buttons(form: Form, asking: boolean, save: () => void)}
+  {#if asking}
+    <span class="ask">{t('journal.askDiscard')}</span>
+    <button type="button" class="danger-text" onclick={() => discard(form)}>{t('journal.discard')}</button>
+    <button type="button" id="{form}-keep" onclick={() => keep(form)}>{t('journal.keepEditing')}</button>
+  {:else}
+    {#if form !== 'compose'}<button type="button" onclick={() => leave(form)}>{t('common.cancel')}</button>{/if}
+    <button type="button" class="glass" disabled={busy} onclick={save}>{t('common.save')}</button>
+  {/if}
+{/snippet}
+
+{#snippet entryForm(form: 'compose' | 'edit', d: EntryDraft, meta: string, asking: boolean, save: () => void)}
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+  <form
+    class="composer"
+    aria-label={form === 'compose' ? t('journal.new') : t('journal.edit')}
+    onsubmit={(e) => {
+      e.preventDefault()
+      save()
+    }}
+    onkeydown={(e) => keys(e, form, save)}
+  >
+    <label class="visually-hidden" for="{form}-body">{t('journal.body')}</label>
+    <textarea id="{form}-body" rows="3" maxlength="50000" placeholder={t('journal.prompt')} bind:value={d.body}></textarea>
+    <div class="bar">
+      {#if !asking}<span class="bar-meta">{meta}</span>{/if}
+      <div class="bar-end">
+        {#if !asking}
+          {@render toggle(t('journal.spoilers'), d.spoilers, (on) => (d.spoilers = on))}
+          {@render toggle(t('journal.private'), d.private, (on) => (d.private = on))}
+        {/if}
+        {@render buttons(form, asking, save)}
+      </div>
+    </div>
+  </form>
 {/snippet}
 
 <div class="cols" bind:this={root}>
@@ -450,21 +399,16 @@
     <section class="panel" aria-labelledby="journal-heading" aria-busy={view === undefined}>
       <div class="head">
         <h2 id="journal-heading">{t('journal.heading')}</h2>
-        {#if view && !entry}
-          <button class="chip" id="journal-new" onclick={newEntry}>{t('journal.new')}</button>
-        {/if}
       </div>
       {#if failed}
         <p class="error" role="alert">{failed}</p>
       {:else if view === undefined}
         <div class="skeleton" aria-hidden="true"><span></span><span></span><span></span></div>
       {:else}
-        {#if entry && entry.id === null}
-          {@render entryEditor(entry)}
-        {/if}
+        {@render entryForm('compose', compose, composerMeta(view.sessionMinutes), composeAsk, saveNew)}
         {#each view.entries as e (e.id)}
-          {#if entry && entry.id === e.id}
-            {@render entryEditor(entry)}
+          {#if editing && editing.id === e.id}
+            <div class="item">{@render entryForm('edit', editing, entryMeta(e), editAsk, saveEdit)}</div>
           {:else if e.conflict}
             <article class="item" aria-label={e.title ?? entryMeta(e)}>
               <div class="meta"><span>{entryMeta(e)}</span></div>
@@ -474,8 +418,8 @@
             <article class="item" aria-label={e.title ?? entryMeta(e)}>
               <div class="meta">
                 <span>{entryMeta(e)}</span>
-                <!-- Hidden while an entry is being written, so nothing replaces its text unasked. -->
-                {#if !entry}{@render more(e.id, t('journal.entryActions'), () => editEntry(e))}{/if}
+                <!-- Hidden while an entry is being edited, so nothing replaces its text unasked. -->
+                {#if !editing}{@render more(e.id, t('journal.entryActions'), () => editEntry(e))}{/if}
               </div>
               {#if e.title}<h3>{e.title}</h3>{/if}
               {#if e.spoilerLevel === 'major' && !shown[e.id]}
@@ -488,7 +432,7 @@
             </article>
           {/if}
         {/each}
-        {#if !view.entries.length && !entry}<p class="empty">{t('journal.empty')}</p>{/if}
+        {#if !view.entries.length}<p class="empty">{t('journal.empty')}</p>{/if}
       {/if}
     </section>
     {#if entryError}<p class="error" role="alert">{entryError}</p>{/if}
@@ -498,7 +442,7 @@
     <section class="panel" aria-labelledby="review-heading" aria-busy={view === undefined}>
       <div class="head">
         <h2 id="review-heading">{t('review.heading')}</h2>
-        {#if view?.review && !view.review.conflict && !review}{@render more(view.review.id, t('review.actions'), () => newReview(view!.review))}{/if}
+        {#if view?.review && !view.review.conflict && !review}{@render more(view.review.id, t('review.actions'), () => openReview(view!.review))}{/if}
       </div>
       {#if view === undefined}
         {#if !failed}<div class="skeleton" aria-hidden="true"><span></span><span></span></div>{/if}
@@ -511,7 +455,7 @@
         {#if confirming === view.review.id}{@render askRow('review', view.review.id)}{/if}
       {:else}
         <p class="empty">{t('review.empty')}</p>
-        <button class="chip" id="review-write" onclick={() => newReview(null)}>{t('review.write')}</button>
+        <button class="chip" id="review-write" onclick={() => openReview(null)}>{t('review.write')}</button>
       {/if}
       {#if view?.others.length}
         <h3 class="sub">{t('review.others')}</h3>
@@ -527,118 +471,37 @@
 </div>
 
 {#snippet shownReview(r: Review, own: boolean)}
-  {#if r.rating !== null}
-    <p class="rating">
-      <span class="visually-hidden">{t('review.ratingNamed', { rating: oneDecimal(r.rating) })}</span>
-      <span aria-hidden="true">{oneDecimal(r.rating)} <small>{t('review.outOf')}</small></span>
-    </p>
-  {/if}
-  {#if own}
-    <p class="tags">
-      <span>{t(r.status === 'published' ? 'review.published' : 'review.draft')}</span><span>{visLabel(r.visibility)}</span>{#if r.containsSpoilers}<span
-          >{t('review.containsSpoilers')}</span
-        >{/if}
-    </p>
-  {/if}
   {#if r.title}<h3>{r.title}</h3>{/if}
   <p class="text">{r.body}</p>
-{/snippet}
-
-{#snippet entryEditor(d: EntryDraft)}
-  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-  <form
-    class="editor"
-    aria-label={d.id ? t('journal.edit') : t('journal.new')}
-    onsubmit={(e) => {
-      e.preventDefault()
-      saveEntry()
-    }}
-    onkeydown={(e) => keys(e, 'entry', saveEntry)}
-  >
-    <div class="f">
-      <label for="entry-title">{t('journal.title')}</label>
-      <input id="entry-title" type="text" maxlength="160" placeholder={t('addGame.optional')} bind:value={d.title} />
-    </div>
-    <div class="f">
-      <label for="entry-body">{t('journal.body')}</label>
-      <textarea id="entry-body" rows="5" maxlength="50000" bind:value={d.body}></textarea>
-    </div>
-    <div class="row3">
-      <div class="f">
-        <label for="entry-day">{t('journal.playedOn')}</label>
-        <input id="entry-day" type="date" bind:value={d.day} />
-      </div>
-      <fieldset class="f">
-        <legend>{t('journal.playedFor')}</legend>
-        <div class="duration">
-          <input id="entry-hours" type="number" min="0" max="1666" inputmode="numeric" bind:value={d.hours} />
-          <label for="entry-hours"><span aria-hidden="true">{t('journal.hoursShort')}</span><span class="visually-hidden">{t('journal.hours')}</span></label>
-          <input id="entry-minutes" type="number" min="0" max="59" inputmode="numeric" bind:value={d.minutes} />
-          <label for="entry-minutes"
-            ><span aria-hidden="true">{t('journal.minutesShort')}</span><span class="visually-hidden">{t('journal.minutes')}</span></label
-          >
-        </div>
-      </fieldset>
-      <div class="f">
-        <label for="entry-mood">{t('journal.mood')}</label>
-        <input id="entry-mood" type="text" maxlength="80" placeholder={t('addGame.optional')} bind:value={d.mood} />
-      </div>
-    </div>
-    <div class="row3">
-      <div class="f wide">
-        <span class="label" id="entry-spoilers">{t('journal.spoilers')}</span>
-        <RadioGroup.Root orientation="horizontal" aria-labelledby="entry-spoilers" bind:value={() => d.spoiler, (v) => (d.spoiler = v as SpoilerLevel)}>
-          {#snippet child({ props })}
-            <div {...props} class="seg">
-              {#each spoilerLevels as level (level)}
-                <RadioGroup.Item value={level}>
-                  {#snippet child({ props })}<button {...props} type="button">{t(`journal.spoiler.${level}`)}</button>{/snippet}
-                </RadioGroup.Item>
-              {/each}
-            </div>
-          {/snippet}
-        </RadioGroup.Root>
-      </div>
-      {@render visMenu('entry', d.visibility, (v) => (d.visibility = v))}
-    </div>
-    {@render buttonRow('entry', [{ label: t('common.save'), run: saveEntry }])}
-  </form>
+  {#if own}
+    <p class="tags">
+      <span>{t(r.status === 'published' ? 'review.published' : 'review.draft')}</span>{#if r.containsSpoilers}<span>{t('review.containsSpoilers')}</span>{/if}
+    </p>
+  {/if}
 {/snippet}
 
 {#snippet reviewEditor(d: ReviewDraft)}
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <form
-    class="editor"
+    class="composer"
     aria-label={d.id ? t('journal.edit') : t('review.write')}
     onsubmit={(e) => {
       e.preventDefault()
-      saveReview(d.status)
+      saveReview()
     }}
-    onkeydown={(e) => keys(e, 'review', () => saveReview(d.status))}
+    onkeydown={(e) => keys(e, 'review', saveReview)}
   >
-    <div class="f">
-      <label for="review-rating">{t('review.rating')}</label>
-      <input id="review-rating" class="short" type="number" min="0" max="10" step="0.1" placeholder={t('addGame.optional')} bind:value={d.rating} />
+    <label class="visually-hidden" for="review-body">{t('review.body')}</label>
+    <textarea id="review-body" rows="6" maxlength="100000" placeholder={t('review.body')} bind:value={d.body}></textarea>
+    <div class="bar">
+      <div class="bar-end">
+        {#if !reviewAsk}
+          {@render toggle(t('review.containsSpoilers'), d.spoilers, (on) => (d.spoilers = on))}
+          {@render toggle(t('review.published'), d.published, (on) => (d.published = on))}
+        {/if}
+        {@render buttons('review', reviewAsk, saveReview)}
+      </div>
     </div>
-    <div class="f">
-      <label for="review-title">{t('journal.title')}</label>
-      <input id="review-title" type="text" maxlength="160" placeholder={t('addGame.optional')} bind:value={d.title} />
-    </div>
-    <div class="f">
-      <label for="review-body">{t('review.body')}</label>
-      <textarea id="review-body" rows="6" maxlength="100000" bind:value={d.body}></textarea>
-    </div>
-    <label class="check"><input type="checkbox" bind:checked={d.spoilers} />{t('review.containsSpoilers')}</label>
-    {@render visMenu('review', d.visibility, (v) => (d.visibility = v))}
-    {@render buttonRow(
-      'review',
-      d.status === 'published'
-        ? [{ label: t('common.save'), run: () => saveReview('published') }]
-        : [
-            { label: t('review.saveDraft'), run: () => saveReview('draft') },
-            { label: t('review.publish'), run: () => saveReview('published') },
-          ],
-    )}
   </form>
 {/snippet}
 
@@ -698,8 +561,7 @@
   }
 
   .item + .item,
-  .editor + .item,
-  .item + .editor {
+  .composer + .item {
     border-top: 1px solid var(--glass-line);
   }
 
@@ -736,19 +598,6 @@
     margin: 4px 0 12px;
     font-size: 13px;
     color: var(--text-2);
-  }
-
-  .rating {
-    margin: 0;
-    font-size: 28px;
-    font-weight: 700;
-    font-variant-numeric: tabular-nums;
-  }
-
-  .rating small {
-    font-size: 14px;
-    font-weight: 400;
-    color: var(--text-3);
   }
 
   .tags {
@@ -819,134 +668,107 @@
     margin-right: auto;
   }
 
-  .editor {
-    padding: 8px 0 4px;
-  }
-
-  .f {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    min-width: 0;
-    margin: 0 0 10px;
-    padding: 0;
-    border: 0;
-  }
-
-  .f > label,
-  .f > legend,
-  .label {
-    padding: 0;
-    margin-bottom: 4px;
-    font-size: 12px;
-    color: var(--text-2);
-  }
-
-  input[type='text'],
-  input[type='number'],
-  input[type='date'],
-  textarea,
-  .field {
-    width: 100%;
-    min-width: 0;
-    height: 36px;
-    padding: 0 10px;
+  /* The text and its bar in one framed box: the journal's composer and every edit. */
+  .composer {
+    margin: 4px 0 12px;
+    padding: 10px 12px;
     border-radius: 10px;
     background: var(--glass);
     border: 1px solid var(--glass-line);
-    color: var(--text);
-    font: inherit;
   }
 
-  input::placeholder,
-  textarea::placeholder {
-    color: var(--text-3);
+  .item .composer {
+    margin: 4px 0 0;
   }
 
   textarea {
-    height: auto;
-    min-height: 96px;
-    padding: 8px 10px;
+    display: block;
+    width: 100%;
+    min-height: 64px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--text);
+    font: inherit;
     line-height: 1.5;
     resize: vertical;
   }
 
-  input.short {
-    width: 120px;
+  textarea::placeholder {
+    color: var(--text-3);
   }
 
-  .field.menu {
+  /* The box is the field: its focus ring stands for the text's. */
+  textarea:focus-visible {
+    outline: none;
+  }
+
+  .composer:focus-within {
+    border-color: var(--glass-on-line);
+  }
+
+  .composer:has(textarea:focus-visible) {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+
+  .bar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    justify-content: space-between;
     gap: 8px;
-    text-align: left;
+    margin-top: 8px;
   }
 
-  .field.menu:hover:not(:disabled) {
-    background: var(--glass-hover);
-  }
-
-  .row3 {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 8px;
-  }
-
-  .row3 .wide {
-    grid-column: span 2;
-  }
-
-  .duration {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .duration input {
-    flex: 1;
-  }
-
-  .duration label {
-    flex: none;
+  .bar-meta {
     font-size: 13px;
-    color: var(--text-2);
+    color: var(--text-3);
+    font-variant-numeric: tabular-nums;
   }
 
-  .seg {
+  .bar-end {
     display: flex;
-    gap: 2px;
-    height: 36px;
-    padding: 2px;
-    border-radius: 10px;
-    background: var(--glass);
-    border: 1px solid var(--glass-line);
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-left: auto;
   }
 
-  .seg button {
-    flex: 1;
-    padding: 0 8px;
-    border-radius: 8px;
+  .bar-end button {
+    padding: 6px 14px;
+  }
+
+  .bar-end .toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 28px;
+    padding: 0 10px;
+    font-size: 12px;
+    border-radius: 999px;
     background: none;
+    border: 1px solid var(--glass-line);
     color: var(--text-2);
   }
 
-  .seg button:hover:not([aria-checked='true']) {
+  .toggle:hover:not(:disabled) {
     background: var(--glass-hover);
     color: var(--text);
   }
 
-  .seg button[aria-checked='true'] {
+  .toggle[aria-pressed='true'] {
     background: var(--glass-on);
+    border-color: var(--glass-on-line);
     color: var(--text);
   }
 
-  .check {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin: 0 0 10px;
-    cursor: pointer;
+  .toggle svg {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2.6;
+    stroke-linecap: round;
+    stroke-linejoin: round;
   }
 
   .act {

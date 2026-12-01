@@ -177,3 +177,7 @@ export const scoreLabel = (score: number | null) => (score === null ? t('score.n
 
 /** A score as a menu row: "4.5 stars", "1 star". */
 export const starsLabel = (score: number) => t('score.stars', { n: score / 2, stars: starsText(score) })
+
+/** The journal composer's meta line: "Today", "Today · 1 h 20 min" with the session a new entry takes. */
+export const composerMeta = (sessionMinutes: number | null) =>
+  [t('journal.today'), sessionMinutes === null ? null : hoursMinutes(sessionMinutes)].filter((s) => s).join(' · ')
