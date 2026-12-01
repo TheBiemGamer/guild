@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use super::super::tests::{Setup, T, card, empty_page, items, page, results, s, setup, strings};
-use super::super::{Feed, save_feed};
+use super::super::{Feed, iso, millis, save_feed};
 use crate::cache::db;
 use crate::gamejournal::client::Me;
 use crate::gamejournal::tests::logged_in;
@@ -223,4 +223,87 @@ fn a_score_from_one_account_never_goes_to_another() {
         ],
     );
     assert_eq!(items(&requests[1]), [sent(&["steam-1"], Some(4), T + 9)]);
+}
+
+#[test]
+#[ignore = "needs a local Game Journal: GAMEJOURNAL_LIVE=http://localhost:3100 and GAMEJOURNAL_LIVE_TOKEN"]
+fn live_scores_round_trip() {
+    use crate::gamejournal::client::{Client, Token};
+    use crate::gamejournal::tests::{Test, session};
+    use std::sync::Arc;
+
+    let server = std::env::var("GAMEJOURNAL_LIVE").unwrap();
+    let token = std::env::var("GAMEJOURNAL_LIVE_TOKEN").unwrap();
+    let host = reqwest::Url::parse(&server).unwrap();
+    assert!(
+        matches!(host.host_str(), Some("localhost" | "127.0.0.1")),
+        "only a local server"
+    );
+    let pc = || {
+        let dir = tempfile::tempdir().unwrap();
+        let session = session(&dir);
+        logged_in(&session, &server, &token);
+        tauri::async_runtime::block_on(session.refresh());
+        assert!(!session.known_logged_out(), "no profile");
+        (dir, session)
+    };
+    let (_a_dir, a) = pc();
+    let (_b_dir, b) = pc();
+    let set = |s: &Test, keys: &[&str], score, at| {
+        db::write_score(&db::open(&s.db).unwrap(), &strings(keys), score, at).unwrap();
+    };
+    let get = |s: &Test, key: &str| db::pref(&db::open(&s.db).unwrap(), key, db::SCORE).unwrap();
+    let sync = |s: &Test, cards: Vec<super::Card>| {
+        tauri::async_runtime::block_on(s.sync_statuses(cards, Arc::new(|_, _| true)))
+    };
+    let client = Client::new(&server, Some(Token::new(token.clone()))).unwrap();
+    let on_server = |key: &str| {
+        let all = tauri::async_runtime::block_on(client.statuses(None)).unwrap();
+        all.statuses
+            .into_iter()
+            .find(|r| r.copy_keys.iter().any(|k| k == key))
+            .map(|r| {
+                (
+                    r.status,
+                    r.rating,
+                    r.rated_at.as_deref().and_then(millis).map(|ms| ms / 1000),
+                )
+            })
+    };
+    let t = crate::library::unix_now() - 1000;
+    let cards = || vec![card(&["steam-987650101", "epic-j2liveA"])];
+
+    // A score on a game with no status goes up alone and comes down on the other PC.
+    set(&a, &["steam-987650101", "epic-j2liveA"], 7, t);
+    sync(&a, cards());
+    assert_eq!(
+        on_server("steam-987650101"),
+        Some((None, Some(7.0), Some(t)))
+    );
+    assert!(a.synced_lately().is_some());
+    sync(&b, cards());
+    assert_eq!(get(&b, "epic-j2liveA"), Some(format!("7:{t}")));
+
+    // A clear on b reaches a; an older local edit on a loses to it.
+    set(&b, &["steam-987650101", "epic-j2liveA"], 0, t + 100);
+    sync(&b, cards());
+    assert_eq!(
+        on_server("steam-987650101"),
+        Some((None, None, Some(t + 100)))
+    );
+    set(&a, &["steam-987650101", "epic-j2liveA"], 9, t + 50);
+    sync(&a, cards());
+    assert_eq!(get(&a, "steam-987650101"), Some(format!("0:{}", t + 100)));
+
+    // A rating with a decimal (as the web can give) shows as the nearest half star and isn't sent back.
+    let item = serde_json::json!([{ "copyKeys": ["steam-987650101"], "rating": 7.3, "ratedAt": iso(t + 200) }]);
+    let items = item.as_array().unwrap().clone();
+    tauri::async_runtime::block_on(client.push_statuses(&items)).unwrap();
+    sync(&a, cards());
+    assert_eq!(get(&a, "steam-987650101"), Some(format!("7:{}", t + 200)));
+    sync(&a, cards());
+    assert_eq!(
+        on_server("steam-987650101"),
+        Some((None, Some(7.3), Some(t + 200)))
+    );
 }
