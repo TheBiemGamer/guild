@@ -48,6 +48,8 @@ pub struct Card {
     hidden: bool,
     collections: Vec<i64>,
     status: PlayStatus,
+    /// The owner's score in half stars, 1–10.
+    score: Option<u8>,
 }
 
 /// The key of the copy Play and Install use.
@@ -61,6 +63,7 @@ fn card(e: &Entry, games: &[Game], ttb: &HashMap<String, u64>, lists: &Lists) ->
         hidden: lists.hidden(e, games),
         collections: lists.collections(e, games),
         status: lists.status(e, games),
+        score: lists.score(e, games),
         key: e.key.clone(),
         chosen: chosen(e, games),
         copy_keys: e.copies.iter().map(|&i| games[i].key()).collect(),

@@ -59,6 +59,14 @@ pub fn parse_status(value: &str) -> Option<(PlayStatus, i64)> {
     Some((status, at.parse().ok()?))
 }
 
+/// A stored score value: half stars 1–10, or 0 once cleared; anything else is `None`.
+pub fn parse_score(value: &str) -> Option<(u8, i64)> {
+    let (score, at) = value.split_once(':')?;
+    let score: u8 = score.parse().ok()?;
+    (score <= 10).then_some(())?;
+    Some((score, at.parse().ok()?))
+}
+
 /// The status set last across a game's copies; a tie goes to the smallest key, none is `Backlog`.
 pub fn newest_status<'a>(rows: impl IntoIterator<Item = (&'a str, PlayStatus, i64)>) -> PlayStatus {
     rows.into_iter()
@@ -76,6 +84,8 @@ pub struct Lists {
     pub collections: HashMap<String, Vec<i64>>,
     /// Play status and when it was set, by copy key.
     pub status: HashMap<String, (PlayStatus, i64)>,
+    /// Score (0: cleared) and when it was set, by copy key.
+    pub score: HashMap<String, (u8, i64)>,
 }
 
 impl Lists {
@@ -117,6 +127,23 @@ impl Lists {
             let &(status, at) = self.status.get(k)?;
             Some((k.as_str(), status, at))
         }))
+    }
+
+    /// The score set last across the copies (a tie goes to the smallest key), in half stars 1–10; none when cleared.
+    pub fn score(&self, e: &Entry, games: &[Game]) -> Option<u8> {
+        if self.score.is_empty() {
+            return None;
+        }
+        e.copies
+            .iter()
+            .filter_map(|&i| {
+                let key = games[i].key();
+                let &(score, at) = self.score.get(&key)?;
+                Some((key, score, at))
+            })
+            .min_by(|a, b| (Reverse(a.2), &a.0).cmp(&(Reverse(b.2), &b.0)))
+            .map(|(_, score, _)| score)
+            .filter(|&s| s > 0)
     }
 }
 
@@ -846,6 +873,28 @@ pub(crate) mod tests {
             .status
             .insert("epic-Pumpkin".into(), (PlayStatus::Beaten, 5));
         assert_eq!(lists.status(&entries[0], &games), PlayStatus::Beaten);
+    }
+
+    #[test]
+    fn an_entry_takes_the_newest_score_of_its_copies_and_a_clear_is_none() {
+        let mut epic = game("Pumpkin", false, None, None);
+        epic.provider = ProviderKind::Epic;
+        let games = vec![epic, game("635320", false, None, None)];
+        let entries = entries::group(
+            &games,
+            &HashMap::from([("epic-Pumpkin".to_string(), 635320)]),
+        );
+        let mut lists = Lists::default();
+        assert_eq!(lists.score(&entries[0], &games), None);
+        lists.score.insert("epic-Pumpkin".into(), (7, 5));
+        lists.score.insert("steam-635320".into(), (9, 4));
+        assert_eq!(lists.score(&entries[0], &games), Some(7));
+        lists.score.insert("steam-635320".into(), (0, 6));
+        assert_eq!(lists.score(&entries[0], &games), None);
+        assert_eq!(parse_score("10:5"), Some((10, 5)));
+        for bad in ["11:5", "-1:5", "7.5:5", "7", "x:1"] {
+            assert_eq!(parse_score(bad), None, "{bad}");
+        }
     }
 
     #[test]

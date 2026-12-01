@@ -113,13 +113,6 @@ export function localDay(ms: number): number {
   return Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 1000
 }
 
-/** A day as a date field's value ("2026-11-28"), and back; an empty or broken value is null. */
-export const dayValue = (secs: number) => new Date(secs * 1000).toISOString().slice(0, 10)
-export function fromDayValue(value: string): number | null {
-  const ms = Date.parse(`${value}T00:00:00Z`)
-  return /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(ms) ? ms / 1000 : null
-}
-
 /** When a journal entry or review was edited, in local time: "28 Nov 2026, 14:05". */
 export function editedLabel(ms: number): string {
   const d = new Date(ms)
@@ -127,19 +120,46 @@ export function editedLabel(ms: number): string {
   return t('date.dayTime', { day: dayLabel(localDay(ms)), time })
 }
 
-/** Played for, in minutes, from its hours and minutes fields: null when both are empty, undefined when one isn't a
- * whole number in range (hours from 0, minutes 0 to 59). */
-export function durationOf(hours: number | null | undefined, minutes: number | null | undefined): number | null | undefined {
-  const empty = (n: number | null | undefined) => n === null || n === undefined || Number.isNaN(n)
-  if (empty(hours) && empty(minutes)) return null
-  const h = empty(hours) ? 0 : hours!
-  const m = empty(minutes) ? 0 : minutes!
-  if (!Number.isInteger(h) || !Number.isInteger(m) || h < 0 || m < 0 || m > 59) return undefined
-  return h * 60 + m
-}
-
 /** A journal entry's meta line: "28 Nov 2026 · 2 h 10 min · tired". The day written stands in for the day played. */
 export function entryMeta(e: Pick<JournalEntry, 'playedAt' | 'writtenAt' | 'durationMinutes' | 'mood'>): string {
   const day = dayLabel(e.playedAt ?? localDay(e.writtenAt))
   return [day, e.durationMinutes === null ? null : hoursMinutes(e.durationMinutes), e.mood].filter((s) => s).join(' · ')
 }
+
+/** A game's score is in half stars, 1–10 (5 stars); null is no score. The most there is: */
+export const SCORE_MAX = 10
+
+/** The score a click on star `star` (0–4) picks, its left half being half a star; picking the score shown clears it. */
+export function pickedScore(current: number | null, star: number, rightHalf: boolean): number | null {
+  const picked = star * 2 + (rightHalf ? 2 : 1)
+  return picked === current ? null : picked
+}
+
+/** The score after a key on the stars: arrows move half a star (below half a star is no score), Home is no score, End is
+ * 5 stars; undefined for any other key. */
+export function keyedScore(current: number | null, key: string): number | null | undefined {
+  const now = current ?? 0
+  const steps: Record<string, number> = { ArrowRight: now + 1, ArrowUp: now + 1, ArrowLeft: now - 1, ArrowDown: now - 1, Home: 0, End: SCORE_MAX }
+  if (!(key in steps)) return undefined
+  const next = Math.min(SCORE_MAX, Math.max(0, steps[key]))
+  return next === 0 ? null : next
+}
+
+/** How star `star` (0–4) is filled at this score. */
+export function starFill(score: number | null, star: number): 'full' | 'half' | 'empty' {
+  const left = (score ?? 0) - star * 2
+  return left >= 2 ? 'full' : left === 1 ? 'half' : 'empty'
+}
+
+/** A score in stars: "4.5" ("4,5" in Dutch), "5". */
+export const starsText = (score: number) => (score % 2 ? oneDecimal(score / 2) : String(score / 2))
+
+/** "Score 4.5 of 5", or "No score". */
+export const scoreLabel = (score: number | null) => (score === null ? t('score.none') : t('score.named', { stars: starsText(score) }))
+
+/** A score as a menu row: "4.5 stars", "1 star". */
+export const starsLabel = (score: number) => t('score.stars', { n: score / 2, stars: starsText(score) })
+
+/** The journal composer's meta line: "Today", "Today · 1 h 20 min" with the session a new entry takes. */
+export const composerMeta = (sessionMinutes: number | null) =>
+  [t('journal.today'), sessionMinutes === null ? null : hoursMinutes(sessionMinutes)].filter((s) => s).join(' · ')

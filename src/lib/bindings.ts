@@ -136,6 +136,8 @@ export const commands = {
 	setFavorite: (key: string, on: boolean) => __TAURI_INVOKE<null>("set_favorite", { key, on }),
 	setHidden: (key: string, on: boolean) => __TAURI_INVOKE<null>("set_hidden", { key, on }),
 	setStatus: (key: string, status: PlayStatus) => __TAURI_INVOKE<null>("set_status", { key, status }),
+	/**  The owner's score in half stars, 1–10 (5 stars); none clears it. */
+	setScore: (key: string, score: number | null) => __TAURI_INVOKE<null>("set_score", { key, score }),
 	/**  Every collection by name, with how many games are in it. */
 	collections: () => __TAURI_INVOKE<Collection[]>("collections"),
 	/**  Returns the new collection's id. */
@@ -145,12 +147,15 @@ export const commands = {
 	deleteCollection: (id: number) => __TAURI_INVOKE<null>("delete_collection", { id }),
 	setInCollection: (key: string, id: number, on: boolean) => __TAURI_INVOKE<null>("set_in_collection", { key, id, on }),
 	journal: (key: string) => __TAURI_INVOKE<JournalView>("journal", { key }),
-	/**  A new entry when `id` is null, else an edit of that entry as the editor showed it (`seen`). */
-	saveJournalEntry: (key: string, id: string | null, seen: number | null, fields: EntryFields) => __TAURI_INVOKE<JournalView>("save_journal_entry", { key, id, seen, fields }),
+	/**
+	 *  A new entry when `id` is null, else an edit of that entry as the editor showed it (`seen`), keeping what the form
+	 *  doesn't show (`journal::entry_fields`).
+	 */
+	saveJournalEntry: (key: string, id: string | null, seen: number | null, form: EntryForm) => __TAURI_INVOKE<JournalView>("save_journal_entry", { key, id, seen, form }),
 	/**  Deletes the entry as the tab showed it (`seen`). */
 	deleteJournalEntry: (key: string, id: string, seen: number) => __TAURI_INVOKE<JournalView>("delete_journal_entry", { key, id, seen }),
 	/**  A new review when `id` is null, else an edit of the card's review as the editor showed it (`seen`). */
-	saveReview: (key: string, id: string | null, seen: number | null, fields: ReviewFields) => __TAURI_INVOKE<JournalView>("save_review", { key, id, seen, fields }),
+	saveReview: (key: string, id: string | null, seen: number | null, form: ReviewForm) => __TAURI_INVOKE<JournalView>("save_review", { key, id, seen, form }),
 	deleteReview: (key: string, id: string, seen: number) => __TAURI_INVOKE<JournalView>("delete_review", { key, id, seen }),
 	/**
 	 *  Settles a conflict on the card's entry (or, with `review`, its review) `id` by keeping one side, as the panel
@@ -350,6 +355,8 @@ export type Card = {
 	hidden: boolean,
 	collections: number[],
 	status: PlayStatus,
+	/**  The owner's score in half stars, 1–10. */
+	score: number | null,
 };
 
 export type Collection = {
@@ -439,6 +446,8 @@ export type Detail = {
 	hidden: boolean,
 	collections: number[],
 	status: PlayStatus,
+	/**  The owner's score in half stars, 1–10. */
+	score: number | null,
 };
 
 export type DetailArt = {
@@ -466,15 +475,15 @@ export type DlcSize = {
 	diskBytes: number | null,
 };
 
-export type EntryFields = {
-	title: string | null,
+/**  What the Journal tab's entry form sends: the text and two toggles. */
+export type EntryForm = {
 	body: string,
-	/**  Any time on the day played, in unix seconds; stored as that day's UTC midnight. */
+	spoilers: boolean,
+	private: boolean,
+	/**  A new entry's day played (any time on that day, in unix seconds); an edit keeps its own. */
 	playedAt: number | null,
+	/**  A new entry's time played, as the composer showed it (`JournalView::session_minutes`); an edit keeps its own. */
 	durationMinutes: number | null,
-	mood: string | null,
-	spoilerLevel: SpoilerLevel,
-	visibility: Visibility,
 };
 
 export type Featured = {
@@ -606,6 +615,11 @@ export type JournalView = {
 	review: Review | null,
 	/**  Reviews on the card's other keys, shown read-only. */
 	others: Review[],
+	/**
+	 *  The minutes of the last session Guild timed for this card when it ended within `SESSION_WINDOW`; the composer
+	 *  shows them, and a new entry saves what it showed.
+	 */
+	sessionMinutes: number | null,
 };
 
 /**  The answer to a cloud save conflict. */
@@ -781,13 +795,11 @@ export type Review = {
 	version: number,
 };
 
-export type ReviewFields = {
-	title: string | null,
+/**  What the Journal tab's review form sends. */
+export type ReviewForm = {
 	body: string,
-	rating: number | null,
-	containsSpoilers: boolean,
-	visibility: Visibility,
-	status: ReviewStatus,
+	spoilers: boolean,
+	published: boolean,
 };
 
 export type ReviewStatus = "draft" | "published";

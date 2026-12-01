@@ -58,6 +58,8 @@ pub struct Detail {
     hidden: bool,
     collections: Vec<i64>,
     status: PlayStatus,
+    /// The owner's score in half stars, 1–10.
+    score: Option<u8>,
 }
 
 #[derive(Serialize, specta::Type)]
@@ -149,6 +151,7 @@ fn detail(
         hidden: lists.hidden(entry, games),
         collections: lists.collections(entry, games),
         status: lists.status(entry, games),
+        score: lists.score(entry, games),
     }
 }
 

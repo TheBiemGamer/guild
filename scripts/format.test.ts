@@ -2,12 +2,15 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  composerMeta,
   dayLabel,
-  durationOf,
-  dayValue,
   entryMeta,
-  fromDayValue,
   groupLabel,
+  keyedScore,
+  pickedScore,
+  scoreLabel,
+  starFill,
+  starsLabel,
   localDay,
   lastPlayedLabel,
   nameFromExe,
@@ -147,13 +150,9 @@ test('protonName reads Proton folder names', () => {
   assert.equal(protonName('Proton - Experimental'), 'Proton - Experimental')
 })
 
-test('a journal day is a UTC midnight, shown and edited as that calendar day', () => {
+test('a journal day is a UTC midnight, shown as that calendar day', () => {
   const day = Date.UTC(2026, 10, 28) / 1000
   assert.equal(dayLabel(day), '28 Nov 2026')
-  assert.equal(dayValue(day), '2026-11-28')
-  assert.equal(fromDayValue('2026-11-28'), day)
-  assert.equal(fromDayValue(''), null)
-  assert.equal(fromDayValue('2026-13-40'), null)
   // Late on 28 Nov local time is still 28 Nov, whatever UTC says.
   assert.equal(localDay(new Date(2026, 10, 28, 23, 30).getTime()), day)
 })
@@ -165,14 +164,39 @@ test('an entry meta line leaves out what is unknown', () => {
   assert.equal(entryMeta({ playedAt: null, writtenAt: new Date(2026, 10, 19, 12).getTime(), durationMinutes: 45, mood: null }), '19 Nov 2026 · 45 min')
 })
 
-test('durationOf adds whole hours and minutes, and refuses what is out of range', () => {
-  assert.equal(durationOf(null, null), null)
-  assert.equal(durationOf(Number.NaN, undefined), null)
-  assert.equal(durationOf(2, 10), 130)
-  assert.equal(durationOf(null, 45), 45)
-  assert.equal(durationOf(3, null), 180)
-  assert.equal(durationOf(1, -30), undefined)
-  assert.equal(durationOf(-1, 0), undefined)
-  assert.equal(durationOf(0, 60), undefined)
-  assert.equal(durationOf(1.5, 0), undefined)
+test('a click picks half or whole stars and the chosen score again clears it', () => {
+  assert.equal(pickedScore(null, 0, false), 1)
+  assert.equal(pickedScore(null, 0, true), 2)
+  assert.equal(pickedScore(null, 4, true), 10)
+  assert.equal(pickedScore(6, 3, false), 7)
+  assert.equal(pickedScore(7, 3, false), null)
+  assert.deepEqual(
+    [0, 1, 2, 3, 4].map((i) => starFill(9, i)),
+    ['full', 'full', 'full', 'full', 'half'],
+  )
+  assert.deepEqual(
+    [0, 1, 2, 3, 4].map((i) => starFill(null, i)),
+    ['empty', 'empty', 'empty', 'empty', 'empty'],
+  )
+})
+
+test('keys move the score by half a star within no score and 5 stars', () => {
+  assert.equal(keyedScore(null, 'ArrowRight'), 1)
+  assert.equal(keyedScore(7, 'ArrowUp'), 8)
+  assert.equal(keyedScore(10, 'ArrowRight'), 10)
+  assert.equal(keyedScore(1, 'ArrowLeft'), null)
+  assert.equal(keyedScore(null, 'ArrowDown'), null)
+  assert.equal(keyedScore(6, 'Home'), null)
+  assert.equal(keyedScore(null, 'End'), 10)
+  assert.equal(keyedScore(6, 'Enter'), undefined)
+})
+
+test('a score is named in stars', () => {
+  assert.equal(scoreLabel(9), 'Score 4.5 of 5')
+  assert.equal(scoreLabel(10), 'Score 5 of 5')
+  assert.equal(scoreLabel(null), 'No score')
+  assert.equal(starsLabel(2), '1 star')
+  assert.equal(starsLabel(1), '0.5 stars')
+  assert.equal(composerMeta(80), 'Today · 1 h 20 min')
+  assert.equal(composerMeta(null), 'Today')
 })

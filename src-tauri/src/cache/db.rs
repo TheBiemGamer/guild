@@ -1,7 +1,7 @@
 //! SQLite library cache so startup can render before the stores are scanned. The same file keeps
-//! user data that is not a cache: settings, launch history, per-game choices (`game_prefs`, favorites, hidden games
-//! and cloud save sync state among them), playtime, collections and the games the owner added (`custom_games`). The `info`
-//! table is cache only.
+//! user data that is not a cache: settings, launch history, per-game choices (`game_prefs`, favorites, hidden games,
+//! play status, score and cloud save sync state among them), playtime, collections and the games the owner added
+//! (`custom_games`). The `info` table is cache only.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavio
 
 use crate::library::custom::CustomGame;
 use crate::library::{Art, Error, Game, Image, ProviderKind};
-use crate::view::{Lists, PlayStatus, newest_status, parse_status};
+use crate::view::{Lists, PlayStatus, newest_status, parse_score, parse_status};
 
 /// Migration steps; `PRAGMA user_version` is how many have run. Schema changes are new steps at the end,
 /// never edits to old ones, and the file name never changes.
@@ -181,6 +181,23 @@ const STEPS: &[&str] = &[
     // pull, a conflict choice) and never by an upload's acknowledgement; an edit names the version it started from.
     "ALTER TABLE journal_entries ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE reviews ADD COLUMN version INTEGER NOT NULL DEFAULT 0;",
+    // 11: Game Journal score sync, beside the status sync (`gamejournal::statuses`; the score itself is the owner's
+    // `score` in `game_prefs`). Per game and account: Game Journal's rating (0–10, NULL once cleared) and when it was
+    // set, with the game's copy keys. Per copy key: the account the score shown here came from, while it is shown.
+    "CREATE TABLE gj_score_remote (
+        scope TEXT NOT NULL,
+        game_id TEXT NOT NULL,
+        key TEXT NOT NULL,
+        rating REAL,
+        rated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (scope, game_id, key)
+    );
+    CREATE TABLE gj_score_origin (
+        key TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        score INTEGER NOT NULL,
+        at INTEGER NOT NULL
+    );",
 ];
 
 /// Opens the database and brings its schema up to date. Every connection goes through here.
@@ -531,12 +548,51 @@ pub fn start_playing(conn: &mut Connection, keys: &[String], at: i64) -> Result<
     Ok(true)
 }
 
-/// Favorites, hidden games, play status and collection members, by copy key.
+/// The owner's score of a copy, `"{score}:{unix seconds}"`: half stars 1–10, or 0 once cleared (`view::parse_score`).
+pub const SCORE: &str = "score";
+
+/// The scores stored on these copies, with when each was set.
+fn scores(conn: &Connection, keys: &[String]) -> Result<Vec<i64>, Error> {
+    let mut times = Vec::new();
+    for key in keys {
+        if let Some((_, at)) = pref(conn, key, SCORE)?.as_deref().and_then(parse_score) {
+            times.push(at);
+        }
+    }
+    Ok(times)
+}
+
+/// Writes the score (0: none) to every copy key as it is.
+pub fn write_score(conn: &Connection, keys: &[String], score: u8, at: i64) -> Result<(), Error> {
+    let value = format!("{score}:{at}");
+    keys.iter()
+        .try_for_each(|key| set_pref(conn, key, SCORE, Some(&value)))
+}
+
+/// Writes the score (none clears it) to every copy key in one transaction, a second after the last one when that was
+/// set in the same second or later, as `set_status` does.
+pub fn set_score(
+    conn: &mut Connection,
+    keys: &[String],
+    score: Option<u8>,
+    at: i64,
+) -> Result<(), Error> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let at = scores(&tx, keys)?
+        .into_iter()
+        .map(|set| set + 1)
+        .fold(at, i64::max);
+    write_score(&tx, keys, score.unwrap_or(0), at)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Favorites, hidden games, play status, scores and collection members, by copy key.
 pub fn lists(conn: &Connection) -> Result<Lists, Error> {
     let mut lists = Lists::default();
     let mut stmt =
-        conn.prepare("SELECT key, name, value FROM game_prefs WHERE name IN (?1, ?2, ?3)")?;
-    for row in stmt.query_map([FAVORITE, HIDDEN, STATUS], |r| {
+        conn.prepare("SELECT key, name, value FROM game_prefs WHERE name IN (?1, ?2, ?3, ?4)")?;
+    for row in stmt.query_map([FAVORITE, HIDDEN, STATUS, SCORE], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -550,6 +606,13 @@ pub fn lists(conn: &Connection) -> Result<Lists, Error> {
                     lists.status.insert(key, parsed);
                 }
                 None => tracing::warn!(key, value, "skipping a malformed play status"),
+            }
+        } else if name == SCORE {
+            match parse_score(&value) {
+                Some(parsed) => {
+                    lists.score.insert(key, parsed);
+                }
+                None => tracing::warn!(key, value, "skipping a malformed score"),
             }
         } else if name == FAVORITE {
             lists.favorite.insert(key);
@@ -1561,6 +1624,24 @@ mod tests {
             pref(&conn, "steam-1", STATUS).unwrap().as_deref(),
             Some("dropped:900")
         );
+    }
+
+    #[test]
+    fn a_score_goes_on_every_copy_and_a_clear_keeps_its_time() {
+        let mut conn = memory();
+        let keys = ["steam-1".to_string(), "epic-A".to_string()];
+        set_score(&mut conn, &keys, Some(7), 100).unwrap();
+        set_score(&mut conn, &keys, Some(8), 100).unwrap();
+        assert_eq!(
+            pref(&conn, "epic-A", SCORE).unwrap().as_deref(),
+            Some("8:101")
+        );
+        set_score(&mut conn, &keys, None, 200).unwrap();
+        let found = lists(&conn).unwrap();
+        assert_eq!(found.score["steam-1"], (0, 200));
+        assert_eq!(found.score["epic-A"], (0, 200));
+        set_pref(&conn, "steam-1", SCORE, Some("12:5")).unwrap();
+        assert!(!lists(&conn).unwrap().score.contains_key("steam-1"));
     }
 
     #[test]

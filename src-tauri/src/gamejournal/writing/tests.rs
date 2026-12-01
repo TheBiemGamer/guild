@@ -409,10 +409,9 @@ fn a_review_written_on_both_sides_takes_game_journals_id() {
     let requests = t.sync(cards(), answers);
     assert_eq!(line(&requests[4]), "PUT /api/v1/reviews/steam-1 HTTP/1.1");
     let sent = body(&requests[4]);
-    assert_eq!(
-        (sent["id"].as_str(), sent["rating"].as_f64()),
-        (Some(mine.as_str()), Some(7.0))
-    );
+    // The review's own rating is no longer sent, so Game Journal keeps the stored one.
+    assert_eq!(sent["id"].as_str(), Some(mine.as_str()));
+    assert!(sent.get("rating").is_none(), "{sent}");
     assert!(t.local(Kind::Review, &mine).is_none());
     let v = t.view(&["steam-1"]);
     let r = v.review.unwrap();
