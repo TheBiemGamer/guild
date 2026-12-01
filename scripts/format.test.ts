@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   dayLabel,
+  durationOf,
   dayValue,
   entryMeta,
   fromDayValue,
@@ -162,4 +163,16 @@ test('an entry meta line leaves out what is unknown', () => {
   assert.equal(entryMeta({ playedAt: day, writtenAt: 0, durationMinutes: 130, mood: 'tired' }), '28 Nov 2026 · 2 h 10 min · tired')
   assert.equal(entryMeta({ playedAt: day, writtenAt: 0, durationMinutes: null, mood: null }), '28 Nov 2026')
   assert.equal(entryMeta({ playedAt: null, writtenAt: new Date(2026, 10, 19, 12).getTime(), durationMinutes: 45, mood: null }), '19 Nov 2026 · 45 min')
+})
+
+test('durationOf adds whole hours and minutes, and refuses what is out of range', () => {
+  assert.equal(durationOf(null, null), null)
+  assert.equal(durationOf(Number.NaN, undefined), null)
+  assert.equal(durationOf(2, 10), 130)
+  assert.equal(durationOf(null, 45), 45)
+  assert.equal(durationOf(3, null), 180)
+  assert.equal(durationOf(1, -30), undefined)
+  assert.equal(durationOf(-1, 0), undefined)
+  assert.equal(durationOf(0, 60), undefined)
+  assert.equal(durationOf(1.5, 0), undefined)
 })

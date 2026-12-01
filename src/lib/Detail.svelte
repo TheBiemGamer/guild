@@ -234,7 +234,11 @@
   function rereadJournal() {
     const key = gameKey
     commands.journal(key).then(
-      (j) => key === gameKey && (journal = j),
+      (j) => {
+        if (key !== gameKey) return
+        journal = j
+        journalFailed = null
+      },
       (e) => key === gameKey && (journalFailed = api.message(e)),
     )
   }
@@ -760,9 +764,12 @@
         </Tabs.List>
 
         <Tabs.Content value={current} tabindex={-1}>
-          {#if current === 'journal'}
+          <!-- Mounted for the whole page, so unsaved drafts survive a tab switch; `hidden` keeps it out of focus and the
+               accessibility tree while another tab shows. -->
+          <div hidden={current !== 'journal'}>
             <Journal gameKey={game.key} view={journal} failed={journalFailed} onview={(v) => (journal = v)} />
-          {:else if current === 'dlc'}
+          </div>
+          {#if current === 'dlc'}
             <section class="panel" aria-label={t('detail.tab.dlc')}>
               <ul class="dlc">
                 {#each dlcs as d (`${d.copy}|${d.id}`)}
@@ -1015,7 +1022,7 @@
                 </Tip>
               </div>
             {/if}
-          {:else}
+          {:else if current !== 'journal'}
             {#if savesError}
               <Tip text={savesError} truncated>
                 {#snippet children({ props })}<p {...props} class="sync-note">{savesError}</p>{/snippet}

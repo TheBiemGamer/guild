@@ -15,8 +15,8 @@ const ENTRY_BODY_MAX: usize = 50_000;
 const REVIEW_BODY_MAX: usize = 100_000;
 const MOOD_MAX: usize = 80;
 const DURATION_MAX: i64 = 100_000;
-/// 2000-01-01 UTC: Game Journal refuses earlier times.
-const EARLIEST: i64 = 946_684_800;
+/// 0001-01-01 UTC: Game Journal reads the day played as `YYYY-MM-DD`, so its year has four digits.
+const FIRST_DAY: i64 = -62_135_596_800;
 const DAY: i64 = 86_400;
 
 /// A text column with a fixed set of values. The first variant is what an unknown stored value reads as.
@@ -212,7 +212,7 @@ struct Entry {
 fn check_entry(f: &EntryFields, now: i64) -> Result<Entry, Msg> {
     let played_at = match f.played_at {
         // A day ahead covers time zones east of UTC, whose today is already tomorrow there.
-        Some(p) if !(EARLIEST..=now + DAY).contains(&p) => return Err(msg!(playedOnOutOfRange)),
+        Some(p) if !(FIRST_DAY..=now + DAY).contains(&p) => return Err(msg!(playedOnOutOfRange)),
         p => p.map(|p| p - p.rem_euclid(DAY)),
     };
     if f.duration_minutes
@@ -928,7 +928,7 @@ mod tests {
         let (_tmp, conn) = db();
         let card = keys(&["steam-1"]);
         let at = |day: i64| EntryFields {
-            played_at: Some(EARLIEST + day * DAY),
+            played_at: Some(946_684_800 + day * DAY),
             ..fields(&format!("day {day}"))
         };
         save_entry(&conn, &card, None, &at(10), w(NOW)).unwrap();
@@ -1132,7 +1132,7 @@ mod tests {
             ),
             (
                 EntryFields {
-                    played_at: Some(EARLIEST - 1),
+                    played_at: Some(FIRST_DAY - 1),
                     ..fields("x")
                 },
                 "playedOnOutOfRange",
@@ -1295,6 +1295,23 @@ mod tests {
             (mine, theirs)
         );
         assert_eq!(v.entries.len(), 1);
+    }
+
+    #[test]
+    fn a_day_played_before_2000_is_kept() {
+        let (_tmp, conn) = db();
+        let card = keys(&["steam-1"]);
+        // 1998-11-21.
+        let day = 911_606_400;
+        let f = EntryFields {
+            played_at: Some(day + 3600),
+            ..fields("Ocarina, first time")
+        };
+        save_entry(&conn, &card, None, &f, w(NOW)).unwrap();
+        assert_eq!(
+            view(&conn, &card, None).unwrap().entries[0].played_at,
+            Some(day)
+        );
     }
 
     #[test]

@@ -15,7 +15,7 @@
   } from './bindings'
   import ActionMenu from './ActionMenu.svelte'
   import ChoiceMenu from './ChoiceMenu.svelte'
-  import { dayLabel, dayValue, editedLabel, entryMeta, fromDayValue, hoursMinutes, localDay } from './format'
+  import { dayLabel, dayValue, durationOf, editedLabel, entryMeta, fromDayValue, hoursMinutes, localDay } from './format'
   import { oneDecimal, t } from './i18n'
 
   let {
@@ -168,12 +168,6 @@
     focus(id ? `[data-more="${id}"]` : which === 'entry' ? '#journal-new' : '#review-write')
   }
 
-  function minutesOf(d: EntryDraft): number | null {
-    const h = Number.isFinite(d.hours) ? d.hours! : null
-    const m = Number.isFinite(d.minutes) ? d.minutes! : null
-    return h === null && m === null ? null : (h ?? 0) * 60 + (m ?? 0)
-  }
-
   /** Runs a change of item `id` (null for a new one); a refusal because it changed meanwhile shows its new version. */
   async function run(which: 'entry' | 'review', id: string | null, call: () => Promise<JournalView>, after: () => void = () => {}) {
     if (busy) return
@@ -208,6 +202,12 @@
   function saveEntry() {
     const d = entry
     if (!d) return
+    const duration = durationOf(d.hours, d.minutes)
+    if (duration === undefined) {
+      entryError = t('journal.badDuration')
+      return
+    }
+    entryError = null
     run(
       'entry',
       d.id,
@@ -216,7 +216,7 @@
           title: d.title,
           body: d.body,
           playedAt: fromDayValue(d.day),
-          durationMinutes: minutesOf(d),
+          durationMinutes: duration,
           mood: d.mood,
           spoilerLevel: d.spoiler,
           visibility: d.visibility,
@@ -244,14 +244,18 @@
     )
   }
 
+  /** The version of the item whose delete is being asked, as it was when the question opened. */
+  let confirmingVersion = -1
+
   function askDelete(id: string) {
+    const shown = view?.entries.find((e) => e.id === id) ?? (view?.review?.id === id ? view.review : undefined)
     confirming = id
+    confirmingVersion = shown?.version ?? -1
     focus('.confirm .keep')
   }
 
   function confirmDelete(which: 'entry' | 'review', id: string) {
-    const shown = which === 'entry' ? view?.entries.find((e) => e.id === id) : view?.review?.id === id ? view.review : undefined
-    const seen = shown?.version ?? -1
+    const seen = confirmingVersion
     run(
       which,
       id,
@@ -558,7 +562,7 @@
     <div class="row3">
       <div class="f">
         <label for="entry-day">{t('journal.playedOn')}</label>
-        <input id="entry-day" type="date" min="2000-01-01" bind:value={d.day} />
+        <input id="entry-day" type="date" bind:value={d.day} />
       </div>
       <fieldset class="f">
         <legend>{t('journal.playedFor')}</legend>

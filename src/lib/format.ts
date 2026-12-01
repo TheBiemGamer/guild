@@ -127,6 +127,17 @@ export function editedLabel(ms: number): string {
   return t('date.dayTime', { day: dayLabel(localDay(ms)), time })
 }
 
+/** Played for, in minutes, from its hours and minutes fields: null when both are empty, undefined when one isn't a
+ * whole number in range (hours from 0, minutes 0 to 59). */
+export function durationOf(hours: number | null | undefined, minutes: number | null | undefined): number | null | undefined {
+  const empty = (n: number | null | undefined) => n === null || n === undefined || Number.isNaN(n)
+  if (empty(hours) && empty(minutes)) return null
+  const h = empty(hours) ? 0 : hours!
+  const m = empty(minutes) ? 0 : minutes!
+  if (!Number.isInteger(h) || !Number.isInteger(m) || h < 0 || m < 0 || m > 59) return undefined
+  return h * 60 + m
+}
+
 /** A journal entry's meta line: "28 Nov 2026 · 2 h 10 min · tired". The day written stands in for the day played. */
 export function entryMeta(e: Pick<JournalEntry, 'playedAt' | 'writtenAt' | 'durationMinutes' | 'mood'>): string {
   const day = dayLabel(e.playedAt ?? localDay(e.writtenAt))
