@@ -31,16 +31,18 @@ Two things set Guild apart from Playnite, GOG Galaxy and Heroic:
 
 - Runs on the player's own Windows PC, often started with Windows and kept in the tray. A notification says when a download finishes.
 - Store logins: Steam by password or QR code in the Steam mobile app; Epic, GOG and Amazon through each store's own login page, after Guild offers to install the tool it needs.
-- Optional services the player sets up themselves: an IGDB app (Twitch developer console) for how long to beat, and a SteamGridDB API key for covers of games they add.
+- Optional services the player sets up themselves: an IGDB app (Twitch developer console) for how long to beat, a SteamGridDB API key for covers of games they add, and a Game Journal account to keep statuses, journal and reviews on the web.
 - Game pages link out to the stores the game is owned in, PCGamingWiki, SteamDB and ProtonDB.
 
 ## Capabilities and Constraints
 
 - **Library:** the full Steam library (installed or not) plus Epic, GOG and Amazon libraries and games the player adds. Sort by title, recent play, playtime or length; filter by store and install status; favorites, hidden games and collections.
 - **Merging:** an Epic, GOG or Amazon copy joins a Steam copy only on an exact, one-to-one Steam appid match (from GOG GamesDB). Never on title alone. A duplicate card is acceptable; two different games shown as one is a failure.
+- **Journal and review:** per game, a journal of play sessions and one review, written and kept on the PC without any account.
+- **Game Journal (optional):** logging in to a Game Journal account in Settings syncs play statuses, journal entries and reviews with it, both ways. Without an account Guild works fully; nothing leaves the PC.
 - **Downloads:** one queue for Epic, GOG and Amazon that can be paused, resumed and reordered.
 - **Game page:** description, screenshots, playtime, last played, how long to beat, store links, and a launcher switcher on the Play button when a game is owned in more than one store.
-- **Privacy:** library, settings and play history stay on the PC. No Guild account, no usage data. Store logins and API keys live in Windows Credential Manager; Steam passwords and Steam Guard codes are never stored.
+- **Privacy:** library, settings and play history stay on the PC. No Guild account, no usage data. Only a Game Journal log-in sends anything: statuses, journal entries and reviews, to that account. Store logins and API keys live in Windows Credential Manager; Steam passwords and Steam Guard codes are never stored.
 - **Reliability:** some store connections are unofficial and can break when a store changes. Guild fails quietly and keeps working from cache.
 - **Languages:** English and Dutch. Guild follows the Windows language and can be switched in Settings.
 - **Not in scope:** achievements, friends, chat, and a light theme.

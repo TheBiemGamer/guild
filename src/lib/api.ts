@@ -19,6 +19,7 @@ import {
   type ProtonKind,
   type QueuedAction,
   type QueueView,
+  type SignInCode,
   type Sort,
   type Store,
   type ToolView,
@@ -131,6 +132,14 @@ export function installProton(kind: ProtonKind, tag: string, onPercent: (percent
   channel.onmessage = onPercent
   return commands.installProton(kind, tag, channel)
 }
+/** Logs in to Game Journal as `attempt` against `server` (null for the default); `onCode` hears the code to show
+ * while Guild waits for the owner to approve it. */
+export function gameJournalLogIn(attempt: number, server: string | null, onCode: (code: SignInCode) => void) {
+  const channel = new Channel<SignInCode>()
+  channel.onmessage = onCode
+  return commands.gameJournalLogIn(attempt, server, channel)
+}
+
 /** The system folder picker; null when it was closed without picking. */
 export async function pickFolder(): Promise<string | null> {
   const path = await open({ directory: true })
@@ -143,6 +152,8 @@ export async function pickExe(folder: string): Promise<string | null> {
 }
 /** The tray menu's Downloads item. Resolves to the unlisten function. */
 export const onOpenDownloads = (f: () => void) => listen('open-downloads', f)
+/** A Game Journal sync changed journal entries or reviews. Resolves to the unlisten function. */
+export const onJournalSynced = (f: () => void) => listen('journal-synced', f)
 
 /**
  * Adds a game (`key` null) or saves the one with `key`; `cover` null keeps its cover. Resolves to the game's key.
@@ -176,7 +187,7 @@ export const clearCache = async () => {
 }
 
 /** Local files come back as paths; the webview loads them through the asset protocol. */
-const url = (path: string | null) => (path ? convertFileSrc(path) : null)
+export const url = (path: string | null) => (path ? convertFileSrc(path) : null)
 
 // Remounted cards (virtual scrolling) reuse the answer instead of asking again.
 // "No art" isn't kept, so a later rescan that finds art can still show it.

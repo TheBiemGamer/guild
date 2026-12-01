@@ -167,6 +167,14 @@ const SERVICE: &str = "cloud.biem.guild";
 const SECRET_USER: &str = "igdb-client-secret";
 const GRID_KEY_USER: &str = "steamgriddb";
 pub const STEAM_TOKEN_USER: &str = "steam-refresh-token";
+// Tests never touch a real log-in, and a debug build never shares one with a release build.
+const GAMEJOURNAL_USER: &str = if cfg!(test) {
+    "gamejournal-test"
+} else if cfg!(debug_assertions) {
+    "gamejournal-debug"
+} else {
+    "gamejournal"
+};
 
 /// The IGDB Client Secret, if one is saved.
 pub fn secret() -> Option<String> {
@@ -196,6 +204,21 @@ pub fn steam_token() -> Option<String> {
 /// Saves the Steam refresh token, or deletes it for `None`. Errors never include the value.
 pub fn set_steam_token(value: Option<&str>) -> Result<(), Msg> {
     write(STEAM_TOKEN_USER, value)
+}
+
+/// The stored Game Journal credential (`gamejournal::Credential` as JSON). Unlike the other secrets, a keyring that
+/// can't be read is an error here, not "none".
+pub fn gamejournal_credential() -> Result<Option<String>, Msg> {
+    match entry(GAMEJOURNAL_USER)?.get_password() {
+        Ok(secret) => Ok(Some(secret)),
+        Err(keyring_core::Error::NoEntry) => Ok(None),
+        Err(e) => Err(keyring_error(e.to_string())),
+    }
+}
+
+/// Saves the Game Journal credential, or deletes it for `None`. Errors never include the value.
+pub fn set_gamejournal_credential(value: Option<&str>) -> Result<(), Msg> {
+    write(GAMEJOURNAL_USER, value)
 }
 
 /// Moves the secrets saved under the name before the rename (`migrate::secrets`).

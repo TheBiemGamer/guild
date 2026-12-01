@@ -1,6 +1,7 @@
 //! Local caches: the library database, downloaded art, and thumbnails. Callers run this off the UI thread.
 
 pub mod db;
+pub mod journal;
 
 use std::path::{Path, PathBuf};
 

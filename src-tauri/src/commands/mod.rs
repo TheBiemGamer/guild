@@ -3,7 +3,9 @@
 
 pub mod custom;
 pub mod game;
+pub mod gamejournal;
 pub mod install;
+pub mod journal;
 pub mod library;
 pub mod lists;
 pub mod settings;
@@ -55,6 +57,8 @@ pub struct AppState {
     /// What the password login asks next.
     steam_pw_steps:
         tokio::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<settings::LoginStep>>>,
+    /// The Game Journal log-in: credential, profile, dot and the one log-in attempt.
+    game_journal: std::sync::Arc<crate::gamejournal::Session<crate::gamejournal::Keyring>>,
     /// The update found by the last check. Held across a check, so checks never stack.
     update: tokio::sync::Mutex<Option<tauri_plugin_updater::Update>>,
 }
@@ -147,10 +151,16 @@ enum Process {
 
 impl AppState {
     pub fn new() -> Self {
+        let dirs = Dirs::new();
+        let game_journal = std::sync::Arc::new(crate::gamejournal::Session::new(
+            crate::gamejournal::Keyring,
+            dirs.db.clone(),
+            &dirs.art,
+        ));
         Self {
             started: Instant::now(),
             shown: std::sync::atomic::AtomicBool::new(false),
-            dirs: Dirs::new(),
+            dirs,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(15))
                 .build()
@@ -169,6 +179,7 @@ impl AppState {
             steam_session_gen: std::sync::atomic::AtomicU64::new(0),
             steam_pw_codes: Mutex::new(None),
             steam_pw_steps: tokio::sync::Mutex::new(None),
+            game_journal,
             update: tokio::sync::Mutex::new(None),
         }
     }

@@ -349,6 +349,7 @@ pub struct SettingsView {
     /// Linux: what Windows games run with; `None` on Windows.
     runner: Option<crate::platform::RunnerView>,
     cache_bytes: u64,
+    game_journal: super::gamejournal::GameJournalView,
 }
 
 #[tauri::command]
@@ -428,6 +429,7 @@ pub async fn settings_view(app: AppHandle) -> Res<SettingsView> {
             tools: tools::view(),
             runner: crate::platform::runner(),
             cache_bytes,
+            game_journal: super::gamejournal::view(&app)?,
         })
     })
     .await
@@ -1106,6 +1108,19 @@ mod tests {
             tools: Vec::new(),
             runner: None,
             cache_bytes: 1 << 20,
+            game_journal: super::super::gamejournal::GameJournalView {
+                server: "https://journal.biem.cloud".into(),
+                default_server: "https://journal.biem.cloud",
+                logged_in: true,
+                account: Some(super::super::gamejournal::Account {
+                    username: "test-user".into(),
+                    display_name: "Test".into(),
+                    avatar: None,
+                }),
+                attention: false,
+                error: None,
+                synced: Some(1_764_000_000),
+            },
         };
         insta::assert_json_snapshot!(view, { ".appVersion" => "[version]", ".epicInstallDir" => "[path]" });
     }

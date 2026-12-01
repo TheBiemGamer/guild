@@ -2,8 +2,8 @@
   import { Dialog, RadioGroup, Switch, Tabs } from 'bits-ui'
   import { onMount, tick, untrack } from 'svelte'
   import * as api from './api'
-  import { commands, type PrefixView, type ProtonKind, type ReleaseView, type SettingsView, type UpdateInfo } from './bindings'
-  import { protonName, sizeLabel } from './format'
+  import { commands, type PrefixView, type ProtonKind, type ReleaseView, type SettingsView, type SignInCode, type UpdateInfo } from './bindings'
+  import { protonName, sizeLabel, syncedLabel } from './format'
   import StoreIcon from './StoreIcon.svelte'
   import Tip from './Tip.svelte'
   import SteamLogin from './SteamLogin.svelte'
@@ -271,6 +271,123 @@
   }
 
   const disconnectSteam = () => change(() => commands.steamDisconnect())
+
+  const journal = $derived(view.gameJournal)
+  /** A log-in runs from Log in until its outcome is on screen; the code shows once the server sent it. */
+  let journalWaiting = $state(false)
+  /** The running log-in's id (`gameJournalReserve`), for Cancel and the page link. */
+  let journalAttempt: number | null = null
+  let journalCode = $state<SignInCode | null>(null)
+  let journalError = $state<string | null>(null)
+  let journalBusy = $state(false)
+  let journalOptions = $state(false)
+  let journalGroup = $state<HTMLElement>()
+  let journalCancel = $state<HTMLButtonElement>()
+  let journalLogIn = $state<HTMLButtonElement>()
+  let journalLogOut = $state<HTMLButtonElement>()
+  /** Settings is still open; a log-in reserved after it closed never starts. */
+  let mounted = true
+  /** Empty for the default server, so the field shows it as its placeholder. It is saved when Log in starts. */
+  let journalServer = $state(untrack(() => (view.gameJournal.server === view.gameJournal.defaultServer ? '' : view.gameJournal.server)))
+  /** The server, shown under the account only when it isn't the default. */
+  const journalHost = $derived(journal.server === journal.defaultServer ? null : journal.server.replace(/^https?:\/\//, ''))
+  const journalApprove = $derived(around('settings.journalApprove', 'link'))
+  /** What the row says under its name. */
+  const journalStatus = $derived.by(() => {
+    if (journal.error) return { text: api.message(journal.error), problem: true }
+    if (journal.account) return null
+    if (journal.loggedIn) return { text: t('settings.loggedIn'), problem: false }
+    if (journal.attention) return { text: t('msg.gameJournalLoggedOut'), problem: true }
+    return { text: t('settings.notLoggedIn'), problem: false }
+  })
+
+  /** Runs `work` from a button in the row; afterwards focus goes to the row's button again if it was in the row. */
+  async function inJournalRow(work: () => Promise<void>) {
+    const owned = !!journalGroup?.contains(document.activeElement)
+    await work()
+    await tick()
+    const now = document.activeElement
+    if (!owned || (now && now !== document.body && !journalGroup?.contains(now))) return
+    ;(journalLogOut ?? journalLogIn ?? journalCancel)?.focus()
+  }
+
+  /** Counts Log in presses; Cancel bumps it too, so a press that was cancelled or replaced leaves the row alone. */
+  let journalRun = 0
+  const stoppedOnPurpose = (e: unknown) => (e as { code?: string })?.code === 'gameJournalLogInStopped'
+
+  const journalLogInNow = () =>
+    inJournalRow(async () => {
+      const run = ++journalRun
+      journalError = null
+      journalCode = null
+      journalWaiting = true
+      tick().then(() => journalCancel?.focus())
+      let ok = false
+      try {
+        const attempt = await commands.gameJournalReserve()
+        // Cancelled, or Settings closed, while the id was on its way.
+        if (run !== journalRun || !mounted) return commands.gameJournalLogInCancel(attempt)
+        journalAttempt = attempt
+        await api.gameJournalLogIn(attempt, journalServer.trim() || null, (code) => run === journalRun && (journalCode = code))
+        ok = true
+      } catch (e) {
+        if (run === journalRun && !stoppedOnPurpose(e)) journalError = api.message(e)
+      } finally {
+        if (run === journalRun) journalAttempt = null
+      }
+      await onchange()
+      if (run !== journalRun) return
+      // Busy until the outcome is on screen, so a second click can't start another log-in.
+      journalWaiting = false
+      journalCode = null
+      const shown = view.gameJournal
+      if (ok)
+        commands.gameJournal().then(
+          (fresh) => view.gameJournal === shown && (view.gameJournal = fresh),
+          () => {},
+        )
+    })
+
+  /** Folds the panel at once; the id names only this press's log-in, so a newer one is safe. */
+  function cancelJournal() {
+    if (!journalWaiting) return
+    journalRun++
+    if (journalAttempt !== null) commands.gameJournalLogInCancel(journalAttempt)
+    journalAttempt = null
+    journalWaiting = false
+    journalCode = null
+    tick().then(() => journalLogIn?.focus())
+  }
+
+  const journalLogOutNow = () =>
+    inJournalRow(async () => {
+      journalError = null
+      journalBusy = true
+      try {
+        await commands.gameJournalLogOut()
+      } catch (e) {
+        journalError = api.message(e)
+      } finally {
+        journalBusy = false
+      }
+      await onchange()
+    })
+
+  const dismissJournal = () =>
+    inJournalRow(async () => {
+      await commands.gameJournalDismiss()
+      await onchange()
+    })
+
+  async function openJournalPage() {
+    if (journalAttempt === null) return
+    journalError = null
+    try {
+      await commands.gameJournalOpenPage(journalAttempt)
+    } catch (e) {
+      if (!stoppedOnPurpose(e)) journalError = api.message(e)
+    }
+  }
 
   /** The Language setting: "system" follows Windows' display language. Language names stay in their own language. */
   const languages = $derived([
@@ -622,6 +739,8 @@
 
   /** Each section starts at its top, also when the one before was scrolled down. */
   function show(name: string) {
+    // The code panel lives on Accounts; a log-in nobody can see stops.
+    if (name !== 'accounts') cancelJournal()
     active = name
     main.scrollTop = 0
   }
@@ -639,8 +758,32 @@
 
   onMount(() => {
     if (view.runner) loadPrefixes()
-    const clock = setInterval(() => (now = Date.now()), 30_000)
-    return () => clearInterval(clock)
+    // The stored profile shows at once; the server's answer replaces it, or signs Guild out after a 401.
+    if (view.gameJournal.loggedIn) {
+      const asked = view.gameJournal
+      commands.gameJournal().then(
+        (fresh) => {
+          // Dropped when the row changed meanwhile (a log-out, a new log-in).
+          if (view.gameJournal !== asked) return
+          if (fresh.attention !== asked.attention) onchange()
+          else view.gameJournal = fresh
+        },
+        () => {},
+      )
+    }
+    const clock = setInterval(() => {
+      now = Date.now()
+      // A status sync that completed while Settings is open.
+      if (view.gameJournal.loggedIn)
+        commands.gameJournalSynced().then((at) => {
+          if (at !== null && view.gameJournal.loggedIn && at !== view.gameJournal.synced) view.gameJournal = { ...view.gameJournal, synced: at }
+        })
+    }, 30_000)
+    return () => {
+      clearInterval(clock)
+      mounted = false
+      cancelJournal()
+    }
   })
 </script>
 
@@ -1155,6 +1298,78 @@
                               </div>
                             </div>
                           {/if}
+                        </div>
+                        <h4>{t('settings.group.gameJournal')}</h4>
+                        <div class="group" bind:this={journalGroup}>
+                          <div class="r">
+                            <div class="logo journal" aria-hidden="true">GJ</div>
+                            <div class="what">
+                              Game Journal
+                              {#if journalStatus}<small class:problem={journalStatus.problem}>{journalStatus.text}</small>
+                              {:else if journal.account}
+                                <small class="account">
+                                  {#if journal.account.avatar}<img src={api.url(journal.account.avatar)} width="16" height="16" alt="" />{/if}
+                                  {journal.account.displayName} · @{journal.account.username}{#if journalHost}&nbsp;· {journalHost}{/if}{#if journal.synced !== null}&nbsp;·
+                                    {syncedLabel(journal.synced, now / 1000)}{/if}
+                                </small>
+                              {/if}
+                            </div>
+                            {#if journal.loggedIn}
+                              <button class="btn danger" bind:this={journalLogOut} disabled={journalBusy} onclick={journalLogOutNow}
+                                >{t('settings.logOut')}</button
+                              >
+                            {:else if !journalWaiting}
+                              {#if journal.attention}<button class="btn" onclick={dismissJournal}>{t('common.dismiss')}</button>{/if}
+                              <button
+                                class="btn opt"
+                                class:open={journalOptions}
+                                aria-expanded={journalOptions}
+                                aria-controls="journal-options"
+                                onclick={() => (journalOptions = !journalOptions)}
+                              >
+                                {t('settings.options')}
+                                {@render chevron()}
+                              </button>
+                              <button class="btn" bind:this={journalLogIn} onclick={journalLogInNow}>{t('common.logIn')}</button>
+                            {/if}
+                          </div>
+                          {#if journalWaiting}
+                            <div class="opts">
+                              <div class="row">
+                                <div class="code-wait" role="status">
+                                  {#if journalCode}
+                                    <span>{journalApprove[0]}<button class="link" onclick={openJournalPage}>{journalCode.page}</button>{journalApprove[1]}</span
+                                    >
+                                    <strong class="code">{journalCode.userCode}</strong>
+                                  {:else}
+                                    <span>{t('settings.journalAsking')}</span>
+                                  {/if}
+                                </div>
+                                <button class="btn" bind:this={journalCancel} onclick={cancelJournal}>{t('common.cancel')}</button>
+                              </div>
+                            </div>
+                          {:else if journalOptions && !journal.loggedIn}
+                            <div class="opts" id="journal-options">
+                              <div class="row">
+                                <label for="journal-server">{t('settings.server')}</label>
+                                <div class="field">
+                                  <input
+                                    id="journal-server"
+                                    type="url"
+                                    placeholder={journal.defaultServer}
+                                    spellcheck="false"
+                                    autocomplete="off"
+                                    bind:value={journalServer}
+                                    onkeydown={(e) => e.key === 'Enter' && journalLogInNow()}
+                                  />
+                                  {#if journalServer.trim()}
+                                    <button class="btn" onclick={() => (journalServer = '')}>{t('common.reset')}</button>
+                                  {/if}
+                                </div>
+                              </div>
+                            </div>
+                          {/if}
+                          {#if journalError}<p class="note" role="alert">{journalError}</p>{/if}
                         </div>
                       </section>
                     {/if}
@@ -1963,6 +2178,40 @@
 
   .logo.igdb {
     background: #9147ff;
+  }
+
+  /* Game Journal's own monogram and colours, as its web app shows them. */
+  .logo.journal {
+    background: #fb7a50;
+    color: #2a0d04;
+    font-size: 11px;
+    font-weight: 700;
+  }
+
+  .what small.account {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .account img {
+    flex: none;
+    border-radius: 50%;
+  }
+
+  .code-wait {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  /* Compared letter by letter with the page: the app's mono stack gives every character one width. */
+  .code {
+    font-family: ui-monospace, 'Cascadia Mono', monospace;
+    font-size: 20px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
   }
 
   .logo.grid {

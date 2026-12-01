@@ -14,6 +14,7 @@ mod epic_login;
 mod epic_playtime;
 #[cfg(target_os = "linux")]
 mod game_tools;
+mod gamejournal;
 mod gamesdb;
 mod gog_login;
 mod igdb;
@@ -93,8 +94,10 @@ fn main() {
         .expect("the launcher window could not start")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                commands::gamejournal::stop_log_in(app);
                 commands::game::stop_queue_on_exit(app);
                 commands::library::end_session_on_exit(app);
+                commands::gamejournal::drain_on_exit(app);
             }
         });
 }
@@ -143,6 +146,12 @@ fn bindings() -> tauri_specta::Builder<tauri::Wry> {
             commands::lists::rename_collection,
             commands::lists::delete_collection,
             commands::lists::set_in_collection,
+            commands::journal::journal,
+            commands::journal::save_journal_entry,
+            commands::journal::delete_journal_entry,
+            commands::journal::save_review,
+            commands::journal::delete_review,
+            commands::journal::keep_version,
             commands::settings::epic_log_in,
             commands::settings::dismiss_epic_notice,
             commands::settings::epic_log_out,
@@ -187,6 +196,14 @@ fn bindings() -> tauri_specta::Builder<tauri::Wry> {
             commands::settings::steam_login_cancel,
             commands::settings::steam_disconnect,
             commands::settings::open_twitch_console,
+            commands::gamejournal::game_journal,
+            commands::gamejournal::game_journal_reserve,
+            commands::gamejournal::game_journal_log_in,
+            commands::gamejournal::game_journal_log_in_cancel,
+            commands::gamejournal::game_journal_open_page,
+            commands::gamejournal::game_journal_log_out,
+            commands::gamejournal::game_journal_dismiss,
+            commands::gamejournal::game_journal_synced,
             commands::game::open_folder,
             commands::game::open_link,
             commands::settings::open_igdb,

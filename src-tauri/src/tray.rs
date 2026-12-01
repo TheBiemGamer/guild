@@ -97,8 +97,14 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-/// With close-to-tray on, the main window's close button hides it; the app keeps polling and downloading.
+/// Focus on the main window wakes a Game Journal sync. With close-to-tray on, its close button hides it; the app keeps
+/// polling and downloading.
 pub fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
+    if let WindowEvent::Focused(true) = event
+        && window.label() == "main"
+    {
+        crate::commands::gamejournal::sync_on_focus(window.app_handle());
+    }
     if let WindowEvent::CloseRequested { api, .. } = event
         && window.label() == "main"
         && crate::commands::close_to_tray(window.app_handle())
@@ -107,5 +113,7 @@ pub fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
         if let Err(e) = window.hide() {
             tracing::warn!("hide window: {e}");
         }
+        // After hiding: a log-in reserved from here on finds the window hidden (`game_journal_log_in`).
+        crate::commands::gamejournal::stop_log_in(window.app_handle());
     }
 }

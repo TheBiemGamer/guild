@@ -99,6 +99,88 @@ const STEPS: &[&str] = &[
     INSERT INTO game_prefs (key, name, value)
         SELECT key, 'gog_save_ts', json FROM info WHERE kind = 'gog-save-ts';
     DELETE FROM info WHERE kind IN ('cloud-saves-sync', 'gog-save-ts');",
+    // 7: Game Journal status sync, per account (`scope`: the build, the server and the user id;
+    // `gamejournal::statuses`). Per card: the copy keys Game Journal last took as that card (NULL until it did), its
+    // status there, the observation it last acknowledged, and one an adopted status replaced before it went up. Per
+    // game: Game Journal's status and copy keys from its feed and answers. Per copy key: the account the status shown
+    // here came from, when sync wrote it, so it is never sent to another account.
+    "CREATE TABLE gj_status_sync (
+        scope TEXT NOT NULL,
+        card TEXT NOT NULL,
+        keys TEXT,
+        status TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        sent TEXT,
+        pending TEXT,
+        game_id TEXT,
+        separate TEXT,
+        PRIMARY KEY (scope, card)
+    );
+    CREATE TABLE gj_status_remote (
+        scope TEXT NOT NULL,
+        game_id TEXT NOT NULL,
+        key TEXT NOT NULL,
+        status TEXT NOT NULL,
+        at_ms INTEGER NOT NULL,
+        PRIMARY KEY (scope, game_id, key)
+    );
+    CREATE TABLE gj_status_origin (
+        key TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        status TEXT NOT NULL,
+        at INTEGER NOT NULL
+    );",
+    // 8: the owner's journal entries and reviews (`cache::journal`), each on the copy key it was written for. Times
+    // in ms; `revision` stays NULL until Game Journal acknowledges a row, and `dirty` marks a local write not yet sent.
+    "CREATE TABLE journal_entries (
+        id TEXT PRIMARY KEY,
+        key TEXT NOT NULL,
+        title TEXT,
+        body TEXT NOT NULL,
+        played_at INTEGER,
+        duration_minutes INTEGER,
+        mood TEXT,
+        spoiler_level TEXT NOT NULL DEFAULT 'none',
+        visibility TEXT NOT NULL DEFAULT 'private',
+        written_at INTEGER NOT NULL,
+        edited_at INTEGER NOT NULL,
+        revision INTEGER,
+        deleted_at INTEGER,
+        dirty INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE INDEX journal_entries_key ON journal_entries (key);
+    CREATE TABLE reviews (
+        id TEXT PRIMARY KEY,
+        key TEXT NOT NULL,
+        title TEXT,
+        body TEXT NOT NULL,
+        rating REAL,
+        contains_spoilers INTEGER NOT NULL DEFAULT 0,
+        visibility TEXT NOT NULL DEFAULT 'private',
+        status TEXT NOT NULL DEFAULT 'draft',
+        published_at INTEGER,
+        edited_at INTEGER NOT NULL,
+        revision INTEGER,
+        deleted_at INTEGER,
+        dirty INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE INDEX reviews_key ON reviews (key);",
+    // 9: Game Journal sync of journal entries and reviews (`gamejournal::writing`). Per row: the account it belongs to
+    // once sent or pulled (NULL: never synced, so it goes to the next account logged in), its game there, the exact
+    // write sent and not yet acknowledged (sent again as is), and Game Journal's version while the owner hasn't chosen
+    // between it and this PC's.
+    "ALTER TABLE journal_entries ADD COLUMN scope TEXT;
+    ALTER TABLE journal_entries ADD COLUMN game_id TEXT;
+    ALTER TABLE journal_entries ADD COLUMN sent TEXT;
+    ALTER TABLE journal_entries ADD COLUMN conflict TEXT;
+    ALTER TABLE reviews ADD COLUMN scope TEXT;
+    ALTER TABLE reviews ADD COLUMN game_id TEXT;
+    ALTER TABLE reviews ADD COLUMN sent TEXT;
+    ALTER TABLE reviews ADD COLUMN conflict TEXT;",
+    // 10: a local version per journal entry and review, raised whenever what the Journal tab shows changes (a save, a
+    // pull, a conflict choice) and never by an upload's acknowledgement; an edit names the version it started from.
+    "ALTER TABLE journal_entries ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE reviews ADD COLUMN version INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// Opens the database and brings its schema up to date. Every connection goes through here.
@@ -390,6 +472,38 @@ pub const HIDDEN: &str = "hidden";
 /// The play status of a copy, `"{status}:{unix seconds}"` (`view::parse_status`).
 pub const STATUS: &str = "status";
 
+/// The statuses stored on these copies, with when each was set.
+pub fn statuses<'a>(
+    conn: &Connection,
+    keys: &'a [String],
+) -> Result<Vec<(&'a str, PlayStatus, i64)>, Error> {
+    let mut rows = Vec::new();
+    for key in keys {
+        if let Some((status, at)) = pref(conn, key, STATUS)?.as_deref().and_then(parse_status) {
+            rows.push((key.as_str(), status, at));
+        }
+    }
+    Ok(rows)
+}
+
+/// Writes the status to every copy key as it is, without `set_status`'s clock rule.
+pub fn write_status(
+    conn: &Connection,
+    keys: &[String],
+    status: PlayStatus,
+    at: i64,
+) -> Result<(), Error> {
+    let value = format!("{}:{at}", status.as_str());
+    keys.iter()
+        .try_for_each(|key| set_pref(conn, key, STATUS, Some(&value)))
+}
+
+/// `at`, or a second after the game's last status when that was set in the same second or later: Game Journal
+/// identifies a status by its whole-second time, so a second edit within one second would read as a retry.
+fn after_last(rows: &[(&str, PlayStatus, i64)], at: i64) -> i64 {
+    rows.iter().map(|&(_, _, set)| set + 1).fold(at, i64::max)
+}
+
 /// Writes the status to every copy key in one transaction.
 pub fn set_status(
     conn: &mut Connection,
@@ -397,11 +511,9 @@ pub fn set_status(
     status: PlayStatus,
     at: i64,
 ) -> Result<(), Error> {
-    let tx = conn.transaction()?;
-    let value = format!("{}:{at}", status.as_str());
-    for key in keys {
-        set_pref(&tx, key, STATUS, Some(&value))?;
-    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let at = after_last(&statuses(&tx, keys)?, at);
+    write_status(&tx, keys, status, at)?;
     tx.commit()?;
     Ok(())
 }
@@ -409,19 +521,12 @@ pub fn set_status(
 /// A launch moves a game to Playing only while its newest status is Backlog (or none). Returns whether it wrote.
 pub fn start_playing(conn: &mut Connection, keys: &[String], at: i64) -> Result<bool, Error> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut rows = Vec::new();
-    for key in keys {
-        if let Some((status, set_at)) = pref(&tx, key, STATUS)?.as_deref().and_then(parse_status) {
-            rows.push((key.as_str(), status, set_at));
-        }
-    }
+    let rows = statuses(&tx, keys)?;
+    let at = after_last(&rows, at);
     if newest_status(rows) != PlayStatus::Backlog {
         return Ok(false);
     }
-    let value = format!("{}:{at}", PlayStatus::Playing.as_str());
-    for key in keys {
-        set_pref(&tx, key, STATUS, Some(&value))?;
-    }
+    write_status(&tx, keys, PlayStatus::Playing, at)?;
     tx.commit()?;
     Ok(true)
 }
@@ -871,6 +976,12 @@ mod tests {
             ["id", "name", "exe", "args", "added"]
         );
         assert_eq!(columns(&conn, "gog_installs"), ["key", "path"]);
+        assert_eq!(
+            columns(&conn, "gj_status_sync"),
+            [
+                "scope", "card", "keys", "status", "at", "sent", "pending", "game_id", "separate"
+            ]
+        );
         set_pref(&conn, "epic-A", "cloud_saves", Some("on")).unwrap();
         set_pref(&conn, "epic-A", "cloud_saves", Some("off")).unwrap();
         assert_eq!(
@@ -1236,12 +1347,16 @@ mod tests {
         );
         set_status(&mut conn, &keys, PlayStatus::Backlog, 20).unwrap();
         assert!(start_playing(&mut conn, &keys, 30).unwrap());
-        for kept in [PlayStatus::Playing, PlayStatus::Beaten, PlayStatus::Dropped] {
-            set_status(&mut conn, &keys, kept, 40).unwrap();
-            assert!(!start_playing(&mut conn, &keys, 50).unwrap());
+        for (at, kept) in [
+            (40, PlayStatus::Playing),
+            (60, PlayStatus::Beaten),
+            (80, PlayStatus::Dropped),
+        ] {
+            set_status(&mut conn, &keys, kept, at).unwrap();
+            assert!(!start_playing(&mut conn, &keys, at + 10).unwrap());
             assert_eq!(
                 pref(&conn, "epic-A", STATUS).unwrap(),
-                Some(format!("{}:40", kept.as_str()))
+                Some(format!("{}:{at}", kept.as_str()))
             );
         }
     }
@@ -1261,6 +1376,191 @@ mod tests {
         }
         set_pref(&conn, "steam-1", STATUS, Some("beaten:400")).unwrap();
         assert!(!start_playing(&mut conn, &keys, 500).unwrap());
+    }
+
+    #[test]
+    fn step_six_file_gets_status_sync_and_keeps_prefs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("library.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for step in &STEPS[..6] {
+                conn.execute_batch(step).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 6).unwrap();
+            set_pref(&conn, "steam-1", STATUS, Some("beaten:100")).unwrap();
+            set_setting(&conn, "sort", Some("title")).unwrap();
+        }
+        let conn = open(&path).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), STEPS.len());
+        assert_eq!(
+            pref(&conn, "steam-1", STATUS).unwrap().as_deref(),
+            Some("beaten:100")
+        );
+        assert_eq!(setting(&conn, "sort").unwrap().as_deref(), Some("title"));
+        assert_eq!(
+            columns(&conn, "gj_status_remote"),
+            ["scope", "game_id", "key", "status", "at_ms"]
+        );
+        let empty: i64 = conn
+            .query_row("SELECT count(*) FROM gj_status_sync", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(empty, 0);
+    }
+
+    #[test]
+    fn step_seven_file_gets_journal_and_reviews_and_keeps_its_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("library.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for step in &STEPS[..7] {
+                conn.execute_batch(step).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 7).unwrap();
+            set_pref(&conn, "steam-1", STATUS, Some("beaten:100")).unwrap();
+            conn.execute(
+                "INSERT INTO gj_status_origin (key, scope, status, at) VALUES ('steam-1', 's', 'beaten', 100)",
+                [],
+            )
+            .unwrap();
+        }
+        let conn = open(&path).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), STEPS.len());
+        assert_eq!(
+            pref(&conn, "steam-1", STATUS).unwrap().as_deref(),
+            Some("beaten:100")
+        );
+        let origins: i64 = conn
+            .query_row("SELECT count(*) FROM gj_status_origin", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(origins, 1);
+        assert_eq!(
+            columns(&conn, "journal_entries"),
+            [
+                "id",
+                "key",
+                "title",
+                "body",
+                "played_at",
+                "duration_minutes",
+                "mood",
+                "spoiler_level",
+                "visibility",
+                "written_at",
+                "edited_at",
+                "revision",
+                "deleted_at",
+                "dirty",
+                "scope",
+                "game_id",
+                "sent",
+                "conflict",
+                "version"
+            ]
+        );
+        assert_eq!(
+            columns(&conn, "reviews"),
+            [
+                "id",
+                "key",
+                "title",
+                "body",
+                "rating",
+                "contains_spoilers",
+                "visibility",
+                "status",
+                "published_at",
+                "edited_at",
+                "revision",
+                "deleted_at",
+                "dirty",
+                "scope",
+                "game_id",
+                "sent",
+                "conflict",
+                "version"
+            ]
+        );
+    }
+
+    #[test]
+    fn step_eight_file_gets_writing_sync_and_keeps_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("library.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for step in &STEPS[..8] {
+                conn.execute_batch(step).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 8).unwrap();
+            conn.execute(
+                "INSERT INTO journal_entries (id, key, body, written_at, edited_at) VALUES ('e1', 'steam-1', 'x', 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO reviews (id, key, body, edited_at, revision, dirty) VALUES ('r1', 'steam-1', 'y', 1, 2, 0)",
+                [],
+            )
+            .unwrap();
+        }
+        let conn = open(&path).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), STEPS.len());
+        let entry: (String, i64, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT body, dirty, scope, sent FROM journal_entries WHERE id = 'e1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(entry, ("x".into(), 1, None, None));
+        let review: (i64, i64, Option<String>) = conn
+            .query_row(
+                "SELECT revision, dirty, conflict FROM reviews WHERE id = 'r1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(review, (2, 0, None));
+    }
+
+    #[test]
+    fn a_fresh_file_has_journal_and_reviews() {
+        let conn = memory();
+        let empty: i64 = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM journal_entries) + (SELECT count(*) FROM reviews)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(empty, 0);
+    }
+
+    #[test]
+    fn a_second_edit_in_the_same_second_is_a_second_later() {
+        let mut conn = memory();
+        let keys = ["steam-1".to_string(), "epic-A".to_string()];
+        set_status(&mut conn, &keys, PlayStatus::Playing, 100).unwrap();
+        set_status(&mut conn, &keys, PlayStatus::Beaten, 100).unwrap();
+        assert_eq!(
+            pref(&conn, "epic-A", STATUS).unwrap().as_deref(),
+            Some("beaten:101")
+        );
+        // A status from Game Journal stamped ahead of this clock still ends up older.
+        set_pref(&conn, "steam-1", STATUS, Some("dropped:500")).unwrap();
+        set_status(&mut conn, &keys, PlayStatus::Backlog, 200).unwrap();
+        assert!(start_playing(&mut conn, &keys, 200).unwrap());
+        assert_eq!(
+            pref(&conn, "steam-1", STATUS).unwrap().as_deref(),
+            Some("playing:502")
+        );
+        set_status(&mut conn, &keys, PlayStatus::Dropped, 900).unwrap();
+        assert_eq!(
+            pref(&conn, "steam-1", STATUS).unwrap().as_deref(),
+            Some("dropped:900")
+        );
     }
 
     #[test]

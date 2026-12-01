@@ -103,6 +103,8 @@ pub struct Library {
     amazon: Option<StoreLogin>,
     /// The same for Amazon.
     amazon_attention: bool,
+    /// Game Journal signed Guild out.
+    game_journal_attention: bool,
     /// The stores the whole library has a game from, in toolbar order; games the owner added don't count.
     stores: Vec<ProviderKind>,
     /// For the sidebar's rows.
@@ -215,6 +217,7 @@ pub fn library(
         gog_attention,
         amazon: s.amazon_login,
         amazon_attention,
+        game_journal_attention: state.game_journal.attention(),
         stores: stores_in_use(&s.games),
         counts: sidebar_counts(&s.entries, &s.games, &s.lists),
     }
@@ -306,6 +309,7 @@ pub async fn load_cache(app: AppHandle) -> Res<ViewPrefs> {
         let twin_lists = crate::gamesdb::all_cached(&conn);
         let ttb = crate::igdb::all_normally(&conn);
         let lists = cache::db::lists(&conn)?;
+        state.game_journal.load_attention(&conn);
         let mut s = state.lock();
         s.ttb = ttb;
         s.lists = lists;
@@ -320,6 +324,7 @@ pub async fn load_cache(app: AppHandle) -> Res<ViewPrefs> {
         super::game::restore_queue(&app, &conn);
         refresh_owned(app.clone(), false);
         fill_twins(app.clone());
+        super::gamejournal::start_sync(&app);
         let saved = settings::load(&conn);
         let updated_to = settings::take_updated(&conn, &app.package_info().version.to_string());
         Ok(ViewPrefs {
@@ -426,6 +431,8 @@ pub(crate) fn fill_twins(app: AppHandle) {
                         regroup(&mut s);
                         // The next poll tells the UI to re-ask the library.
                         s.library_changed = true;
+                        // Cards may have merged: their copy keys go to Game Journal.
+                        state.game_journal.wake_sync();
                     }
                 }
                 Err(e) => {
@@ -1965,6 +1972,7 @@ mod tests {
             gog_attention: true,
             amazon: None,
             amazon_attention: false,
+            game_journal_attention: false,
             stores: stores_in_use(&games),
             counts: sidebar_counts(&entries, &games, &lists),
         };

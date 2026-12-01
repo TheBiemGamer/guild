@@ -83,6 +83,7 @@
     gogAttention: false,
     amazon: null,
     amazonAttention: false,
+    gameJournalAttention: false,
     stores: [],
     counts: { library: 0, favorites: 0, hidden: 0, playing: 0, backlog: 0, beaten: 0, dropped: 0 },
   })
@@ -501,8 +502,8 @@
   const cancelDownload = (key: string) => changeQueue(() => commands.cancelInstall(key))
   const resumeDownloads = () => changeQueue(commands.resumeDownloads)
 
-  /** A store needs the owner: the dot on the Settings row and on Settings' Accounts. */
-  const attention = $derived(lib.epicAttention || lib.steamAttention || lib.gogAttention || lib.amazonAttention)
+  /** A store or Game Journal needs the owner: the dot on the Settings row and on Settings' Accounts. */
+  const attention = $derived(lib.epicAttention || lib.steamAttention || lib.gogAttention || lib.amazonAttention || lib.gameJournalAttention)
   const ambientHero = $derived(open !== null && tint !== undefined ? tint : (featured?.hero ?? null))
   const showContinue = $derived(libView === null && featured !== null && query === '' && (settings?.showBanner ?? true))
   const BANNER_H = 180
@@ -736,6 +737,7 @@
             ontint={(url) => (tint = url)}
             onedit={openAddGame}
             conflict={saveConflict}
+            {settingsOpen}
           />
         {/if}
       </div>

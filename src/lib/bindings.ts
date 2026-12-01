@@ -144,6 +144,19 @@ export const commands = {
 	/**  The games stay in the library. */
 	deleteCollection: (id: number) => __TAURI_INVOKE<null>("delete_collection", { id }),
 	setInCollection: (key: string, id: number, on: boolean) => __TAURI_INVOKE<null>("set_in_collection", { key, id, on }),
+	journal: (key: string) => __TAURI_INVOKE<JournalView>("journal", { key }),
+	/**  A new entry when `id` is null, else an edit of that entry as the editor showed it (`seen`). */
+	saveJournalEntry: (key: string, id: string | null, seen: number | null, fields: EntryFields) => __TAURI_INVOKE<JournalView>("save_journal_entry", { key, id, seen, fields }),
+	/**  Deletes the entry as the tab showed it (`seen`). */
+	deleteJournalEntry: (key: string, id: string, seen: number) => __TAURI_INVOKE<JournalView>("delete_journal_entry", { key, id, seen }),
+	/**  A new review when `id` is null, else an edit of the card's review as the editor showed it (`seen`). */
+	saveReview: (key: string, id: string | null, seen: number | null, fields: ReviewFields) => __TAURI_INVOKE<JournalView>("save_review", { key, id, seen, fields }),
+	deleteReview: (key: string, id: string, seen: number) => __TAURI_INVOKE<JournalView>("delete_review", { key, id, seen }),
+	/**
+	 *  Settles a conflict on the card's entry (or, with `review`, its review) `id` by keeping one side, as the panel
+	 *  showed it (`theirs`, Game Journal's revision; null when it is gone there).
+	 */
+	keepVersion: (key: string, id: string, review: boolean, keep: KeepSide, theirs: number | null) => __TAURI_INVOKE<JournalView>("keep_version", { key, id, review, keep, theirs }),
 	/**  Opens Epic's login window, hands the code to Legendary, then loads the Epic library. */
 	epicLogIn: () => __TAURI_INVOKE<null>("epic_log_in"),
 	dismissEpicNotice: () => __TAURI_INVOKE<void>("dismiss_epic_notice"),
@@ -253,6 +266,23 @@ export const commands = {
 	steamDisconnect: () => __TAURI_INVOKE<null>("steam_disconnect"),
 	/**  The page where the owner creates the Twitch application IGDB needs. */
 	openTwitchConsole: () => __TAURI_INVOKE<null>("open_twitch_console"),
+	/**  Settings' Game Journal row, refreshed from the server when logged in. */
+	gameJournal: () => __TAURI_INVOKE<GameJournalView>("game_journal"),
+	/**  An id for the next log-in, so it can be cancelled before it starts. */
+	gameJournalReserve: () => __TAURI_INVOKE<number>("game_journal_reserve"),
+	/**
+	 *  Logs in as `attempt` against `server`, the address the owner sees (`None` for the default), saving it first:
+	 *  sends the code to show through `on_code`, opens the approval page, and waits for the owner. A newer log-in, Cancel,
+	 *  leaving Accounts, closing Settings, hiding the window and quitting stop it.
+	 */
+	gameJournalLogIn: (attempt: number, server: string | null, onCode: Channel<SignInCode>) => __TAURI_INVOKE<GameJournalView>("game_journal_log_in", { attempt, server, onCode }),
+	/**  Stops log-in `attempt`, running or queued. Never waits. */
+	gameJournalLogInCancel: (attempt: number) => __TAURI_INVOKE<void>("game_journal_log_in_cancel", { attempt }),
+	gameJournalOpenPage: (attempt: number) => __TAURI_INVOKE<null>("game_journal_open_page", { attempt }),
+	gameJournalLogOut: () => __TAURI_INVOKE<null>("game_journal_log_out"),
+	gameJournalDismiss: () => __TAURI_INVOKE<void>("game_journal_dismiss"),
+	/**  When a sync last completed, if one did since Guild started; reads neither the keyring nor the server. */
+	gameJournalSynced: () => __TAURI_INVOKE<number | null>("game_journal_synced"),
 	/**  Opens an installed game's folder in File Explorer. */
 	openFolder: (key: string) => __TAURI_INVOKE<null>("open_folder", { key }),
 	/**  Opens one of the game page's links in the default browser. The URL is built here from the kind. */
@@ -280,6 +310,13 @@ export const commands = {
 };
 
 /* Types */
+export type Account = {
+	username: string,
+	displayName: string,
+	/**  The avatar file, for the asset protocol; its name changes with the avatar's URL. */
+	avatar: string | null,
+};
+
 export type Action = "play" | 
 /**  Epic and GOG: start an out-of-date game without updating it first (a GOG Play never updates). */
 "playOutdated" | "install" | 
@@ -429,6 +466,17 @@ export type DlcSize = {
 	diskBytes: number | null,
 };
 
+export type EntryFields = {
+	title: string | null,
+	body: string,
+	/**  Any time on the day played, in unix seconds; stored as that day's UTC midnight. */
+	playedAt: number | null,
+	durationMinutes: number | null,
+	mood: string | null,
+	spoilerLevel: SpoilerLevel,
+	visibility: Visibility,
+};
+
 export type Featured = {
 	key: string,
 	/**  The copy key Play uses. */
@@ -451,6 +499,21 @@ export type GameInfo = {
 	screenshots: string[],
 	/**  Whether the Steam store page lists DLC; `None` when unknown (other sources, older caches). */
 	hasDlc?: boolean | null,
+};
+
+export type GameJournalView = {
+	/**  The logged-in session's server, else the server address set here. */
+	server: string,
+	defaultServer: string,
+	loggedIn: boolean,
+	/**  From the last `GET /api/v1/me` with this log-in; `None` until one answered. */
+	account: Account | null,
+	/**  Game Journal ended the session (a 401): the Settings dot until a log-in or Dismiss. */
+	attention: boolean,
+	/**  The keyring can't be read, or refused to forget a session Game Journal ended. */
+	error: Msg | null,
+	/**  When a sync with this log-in last completed with nothing left over, in Unix seconds. */
+	synced: number | null,
 };
 
 export type GamePrefix = {
@@ -514,8 +577,42 @@ export type InstallPlan = {
 	build: Build | null,
 };
 
+export type JournalEntry = {
+	id: string,
+	title: string | null,
+	body: string,
+	/**  The day played, as that day's UTC midnight in unix seconds. */
+	playedAt: number | null,
+	durationMinutes: number | null,
+	mood: string | null,
+	spoilerLevel: SpoilerLevel,
+	visibility: Visibility,
+	/**  Unix ms; never changes. */
+	writtenAt: number,
+	/**  Unix ms. */
+	editedAt: number,
+	/**  Deleted on this PC; shown only while in conflict. */
+	deleted: boolean,
+	conflict: SyncConflict | null,
+	/**  This PC's version of what is shown; an edit or delete names it and is refused once it moved on. */
+	version: number,
+};
+
+/**  A card's Journal tab. */
+export type JournalView = {
+	/**  Newest first by the day played (else the day written), then by when written. */
+	entries: JournalEntry[],
+	/**  The review on the card's target key, which Guild edits. */
+	review: Review | null,
+	/**  Reviews on the card's other keys, shown read-only. */
+	others: Review[],
+};
+
 /**  The answer to a cloud save conflict. */
 export type Keep = "cloud" | "local";
+
+/**  Which side of a conflict the owner keeps. */
+export type KeepSide = "thisPc" | "gameJournal";
 
 /**  A copy's own launch options, kept in `game_prefs` as JSON. `exe` is relative to the install folder. */
 export type LaunchOptions = {
@@ -553,6 +650,8 @@ export type Library = {
 	amazon: StoreLogin | null,
 	/**  The same for Amazon. */
 	amazonAttention: boolean,
+	/**  Game Journal signed Guild out. */
+	gameJournalAttention: boolean,
 	/**  The stores the whole library has a game from, in toolbar order; games the owner added don't count. */
 	stores: Store[],
 	/**  For the sidebar's rows. */
@@ -662,6 +761,37 @@ export type ReleaseView = {
 	installed: boolean,
 };
 
+export type Review = {
+	id: string,
+	title: string | null,
+	body: string,
+	/**  0–10 in steps of 0.1. */
+	rating: number | null,
+	containsSpoilers: boolean,
+	visibility: Visibility,
+	status: ReviewStatus,
+	/**  Unix ms. */
+	publishedAt: number | null,
+	/**  Unix ms. */
+	editedAt: number,
+	/**  Deleted on this PC; shown only while in conflict. */
+	deleted: boolean,
+	conflict: SyncConflict | null,
+	/**  This PC's version of what is shown; an edit or delete names it and is refused once it moved on. */
+	version: number,
+};
+
+export type ReviewFields = {
+	title: string | null,
+	body: string,
+	rating: number | null,
+	containsSpoilers: boolean,
+	visibility: Visibility,
+	status: ReviewStatus,
+};
+
+export type ReviewStatus = "draft" | "published";
+
 /**
  *  Windows games on Linux, for Settings: whether umu-launcher and winetricks are found, the Proton builds found
  *  (newest first) and the one chosen in Settings (none is the newest).
@@ -741,6 +871,15 @@ export type SettingsView = {
 	/**  Linux: what Windows games run with; `None` on Windows. */
 	runner: RunnerView | null,
 	cacheBytes: number,
+	gameJournal: GameJournalView,
+};
+
+/**  What the owner types at the server's `/device` page. */
+export type SignInCode = {
+	/**  `ABCD-EFGH`. */
+	userCode: string,
+	/**  The page as the owner reads it, like `journal.biem.cloud/device`. */
+	page: string,
 };
 
 export type Sort = "title" | "lastPlayed" | 
@@ -748,6 +887,9 @@ export type Sort = "title" | "lastPlayed" |
 "mostPlayed" | 
 /**  Was `playtime`; the old name still parses. */
 "playtime" | "longestToBeat" | "shortestToBeat";
+
+/**  Major first: an entry whose level can't be read keeps its text hidden. */
+export type SpoilerLevel = "major" | "none" | "minor";
 
 export type SteamDlc = {
 	id: string,
@@ -772,6 +914,33 @@ export type StoreLogin =
 "noTool" | "loggedOut" | "loggedIn" | 
 /**  The tool couldn't confirm the login, e.g. offline: keep the last known games. */
 "unreachable";
+
+/**  Changed on this PC and on Game Journal: Game Journal's side, until the owner keeps one. */
+export type SyncConflict = {
+	/**  Game Journal's version; none when it was deleted there. */
+	theirs: Theirs | null,
+	/**  When Game Journal's version was edited or deleted, in unix ms; unknown once it is gone for good. */
+	editedAt: number | null,
+	/**
+	 *  Game Journal's revision; none once it is gone for good. Keeping a side names it, so a newer one isn't decided
+	 *  unseen.
+	 */
+	revision: number | null,
+};
+
+/**  Game Journal's version of an entry or review; the other kind's fields are none. */
+export type Theirs = {
+	title: string | null,
+	body: string,
+	visibility: Visibility,
+	playedAt: number | null,
+	durationMinutes: number | null,
+	mood: string | null,
+	spoilerLevel: SpoilerLevel | null,
+	rating: number | null,
+	containsSpoilers: boolean | null,
+	status: ReviewStatus | null,
+};
 
 /**  Seconds; `None` when unknown. */
 export type TimeToBeat = {
@@ -807,6 +976,9 @@ export type ViewPrefs = {
 	updatedTo: string | null,
 	uiLanguage: string,
 };
+
+/**  Who sees it on Game Journal once uploaded. */
+export type Visibility = "private" | "unlisted" | "public";
 
 export type WineSizes = {
 	prefixes: DirSize[],

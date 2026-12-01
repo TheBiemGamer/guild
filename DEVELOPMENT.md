@@ -56,6 +56,21 @@ git diff -- '*.snap'                            # then read what changed
 
 On PowerShell, set the variable first with `$env:INSTA_UPDATE='always'`. Commit the changed `.snap` files with the code. In review, a changed command snapshot means the UI now gets different JSON, so `src/lib/bindings.ts` and the UI code that reads it may need changes too.
 
+## Game Journal locally
+
+A debug build can log in to a Game Journal on your own machine (`http://localhost` on any port); release builds accept only `https://` servers. A debug build keeps its own log-in, apart from a release build's.
+
+1. Run Game Journal from its repo (`docker compose up -d postgres redis`, then `pnpm dev`, on port 3000), with a test account such as the seeded `smoke2@example.com`.
+2. In Guild, open Settings → Accounts → Game Journal → Options, set the server to `http://localhost:3000`, and log in. The browser opens the server's `/device` page with the code filled in.
+
+The ignored live tests run against such a server on port 3100 with a session token of a test account:
+
+```bash
+cd src-tauri && GAMEJOURNAL_LIVE=http://localhost:3100 GAMEJOURNAL_LIVE_TOKEN=<token> cargo test -- --ignored live_push_pull_and_regroup live_journal_and_reviews_between_two_pcs
+```
+
+Never point them at a real account: they write statuses, journal entries and reviews.
+
 ## Code layout
 
 ```

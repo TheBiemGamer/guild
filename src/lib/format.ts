@@ -2,7 +2,7 @@
 // picked program suggests. The words come from the language files; `node --test scripts/` loads it as plain TypeScript.
 
 import { oneDecimal, t } from './i18n.ts'
-import type { Progress } from './bindings.ts'
+import type { JournalEntry, Progress } from './bindings.ts'
 
 export type { Progress }
 
@@ -19,7 +19,7 @@ const GB = 1024 * MB
 const gb = (bytes: number) => oneDecimal(bytes / GB)
 const percent = (p: Progress) => `${Math.round(p.fraction * 100)}%`
 /** "45 min", "1 h 20 min". */
-const hoursMinutes = (minutes: number) =>
+export const hoursMinutes = (minutes: number) =>
   minutes < 60 ? t('time.minutes', { n: minutes }) : t('time.hoursMinutes', { h: Math.floor(minutes / 60), m: minutes % 60 })
 /** " · 13 s left", " · 2 min left" (rounded up), " · 1 h 20 min left"; empty while unknown. */
 function left(secs: number | null): string {
@@ -99,4 +99,47 @@ export function protonName(folder: string): string {
   const cachy = /^proton-cachyos-([\d.]+)-\d+(?:-slr)?-x86_64(?:_(v\d))?$/i.exec(folder)
   if (cachy) return `Proton-CachyOS ${cachy[1]}${cachy[2] ? ` (${cachy[2]})` : ''}`
   return folder.replace(/^(GE-Proton[\d-]+?)-x86_64$/, '$1')
+}
+
+/** "28 Nov 2026" for a day stored as its UTC midnight in unix seconds. */
+export function dayLabel(secs: number): string {
+  const d = new Date(secs * 1000)
+  return t('date.dayMonthYear', { day: d.getUTCDate(), month: t(`date.month${d.getUTCMonth() + 1}`), year: d.getUTCFullYear() })
+}
+
+/** The local calendar day of a moment in ms, as that day's UTC midnight in unix seconds. */
+export function localDay(ms: number): number {
+  const d = new Date(ms)
+  return Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 1000
+}
+
+/** A day as a date field's value ("2026-11-28"), and back; an empty or broken value is null. */
+export const dayValue = (secs: number) => new Date(secs * 1000).toISOString().slice(0, 10)
+export function fromDayValue(value: string): number | null {
+  const ms = Date.parse(`${value}T00:00:00Z`)
+  return /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(ms) ? ms / 1000 : null
+}
+
+/** When a journal entry or review was edited, in local time: "28 Nov 2026, 14:05". */
+export function editedLabel(ms: number): string {
+  const d = new Date(ms)
+  const time = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  return t('date.dayTime', { day: dayLabel(localDay(ms)), time })
+}
+
+/** Played for, in minutes, from its hours and minutes fields: null when both are empty, undefined when one isn't a
+ * whole number in range (hours from 0, minutes 0 to 59). */
+export function durationOf(hours: number | null | undefined, minutes: number | null | undefined): number | null | undefined {
+  const empty = (n: number | null | undefined) => n === null || n === undefined || Number.isNaN(n)
+  if (empty(hours) && empty(minutes)) return null
+  const h = empty(hours) ? 0 : hours!
+  const m = empty(minutes) ? 0 : minutes!
+  if (!Number.isInteger(h) || !Number.isInteger(m) || h < 0 || m < 0 || m > 59) return undefined
+  return h * 60 + m
+}
+
+/** A journal entry's meta line: "28 Nov 2026 · 2 h 10 min · tired". The day written stands in for the day played. */
+export function entryMeta(e: Pick<JournalEntry, 'playedAt' | 'writtenAt' | 'durationMinutes' | 'mood'>): string {
+  const day = dayLabel(e.playedAt ?? localDay(e.writtenAt))
+  return [day, e.durationMinutes === null ? null : hoursMinutes(e.durationMinutes), e.mood].filter((s) => s).join(' · ')
 }
