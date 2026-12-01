@@ -8,7 +8,6 @@
     type JournalView,
     type KeepSide,
     type Review,
-    type Seen,
     type Theirs,
     type ReviewStatus,
     type SpoilerLevel,
@@ -36,7 +35,7 @@
   type EntryDraft = {
     id: string | null
     /** When the entry being edited was last edited, as shown; the save is refused if it changed since. */
-    seen: Seen | null
+    seen: number | null
     title: string
     body: string
     day: string
@@ -48,7 +47,7 @@
   }
   type ReviewDraft = {
     id: string | null
-    seen: Seen | null
+    seen: number | null
     rating: number | null
     title: string
     body: string
@@ -118,7 +117,7 @@
     const d = e.durationMinutes
     entry = {
       id: e.id,
-      seen: { editedAt: e.editedAt, revision: e.revision },
+      seen: e.version,
       title: e.title ?? '',
       body: e.body,
       day: e.playedAt === null ? '' : dayValue(e.playedAt),
@@ -135,7 +134,7 @@
     review = r
       ? {
           id: r.id,
-          seen: { editedAt: r.editedAt, revision: r.revision },
+          seen: r.version,
           rating: r.rating,
           title: r.title ?? '',
           body: r.body,
@@ -186,7 +185,8 @@
       if (which === 'entry') entryError = api.message(e)
       else reviewError = api.message(e)
       const code = (e as { code?: string } | null)?.code
-      if (id && (code === 'editedMeanwhile' || code === 'changedBeforeDelete')) await reread(which, id)
+      const moved = ['editedMeanwhile', 'changedBeforeDelete', 'journalEntryGone', 'reviewGone']
+      if (id && code && moved.includes(code)) await reread(which, id)
     } finally {
       busy = false
     }
@@ -199,7 +199,7 @@
       onview(v)
       const fresh = which === 'entry' ? v.entries.find((x) => x.id === id) : v.review?.id === id ? v.review : undefined
       const draft = which === 'entry' ? entry : review
-      if (fresh && draft?.id === id) draft.seen = { editedAt: fresh.editedAt, revision: fresh.revision }
+      if (fresh && draft?.id === id) draft.seen = fresh.version
     } catch {
       // The error shown already says what happened.
     }
@@ -251,7 +251,7 @@
 
   function confirmDelete(which: 'entry' | 'review', id: string) {
     const shown = which === 'entry' ? view?.entries.find((e) => e.id === id) : view?.review?.id === id ? view.review : undefined
-    const seen: Seen = shown ? { editedAt: shown.editedAt, revision: shown.revision } : { editedAt: 0, revision: null }
+    const seen = shown?.version ?? -1
     run(
       which,
       id,

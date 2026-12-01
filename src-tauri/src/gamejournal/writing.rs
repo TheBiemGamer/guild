@@ -288,7 +288,10 @@ fn take(
         }) => {
             if theirs.is_none_or(|t| t.revision <= r.revision) {
                 conn.execute(
-                    &format!("UPDATE {} SET conflict = ?2 WHERE id = ?1", kind.table()),
+                    &format!(
+                        "UPDATE {} SET conflict = ?2, version = version + 1 WHERE id = ?1",
+                        kind.table()
+                    ),
                     params![r.id, json_of(&Some(r))],
                 )?;
             }
@@ -799,7 +802,8 @@ impl<S: CredentialStore> Session<S> {
                 let key = key_for(Some(&l.key), &current.copy_keys, &targets).unwrap_or(l.key);
                 tx.execute(
                     &format!(
-                        "UPDATE {table} SET id = ?2, key = ?3, conflict = ?4, sent = NULL, scope = ?5, game_id = ?6
+                        "UPDATE {table} SET id = ?2, key = ?3, conflict = ?4, sent = NULL, scope = ?5, game_id = ?6,
+                            version = version + 1
                         WHERE id = ?1"
                     ),
                     params![id, current.id, key, json_of(&Some(&*current)), pass.scope, current.game_id],
@@ -881,6 +885,7 @@ pub fn resolve(
             tx.execute(
                 &format!(
                     "UPDATE {table} SET id = ?2, revision = NULL, game_id = NULL, sent = NULL, conflict = NULL,
+                        version = version + 1,
                         dirty = 1 WHERE id = ?1"
                 ),
                 params![id, journal::new_id(&tx)?],
@@ -889,7 +894,8 @@ pub fn resolve(
         (KeepSide::ThisPc, Some(r)) => {
             tx.execute(
                 &format!(
-                    "UPDATE {table} SET revision = ?2, sent = NULL, conflict = NULL, dirty = 1 WHERE id = ?1"
+                    "UPDATE {table} SET revision = ?2, sent = NULL, conflict = NULL, dirty = 1, version = version + 1
+                    WHERE id = ?1"
                 ),
                 params![id, r.revision],
             )?;

@@ -177,6 +177,10 @@ const STEPS: &[&str] = &[
     ALTER TABLE reviews ADD COLUMN game_id TEXT;
     ALTER TABLE reviews ADD COLUMN sent TEXT;
     ALTER TABLE reviews ADD COLUMN conflict TEXT;",
+    // 10: a local version per journal entry and review, raised whenever what the Journal tab shows changes (a save, a
+    // pull, a conflict choice) and never by an upload's acknowledgement; an edit names the version it started from.
+    "ALTER TABLE journal_entries ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE reviews ADD COLUMN version INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// Opens the database and brings its schema up to date. Every connection goes through here.
@@ -1451,7 +1455,8 @@ mod tests {
                 "scope",
                 "game_id",
                 "sent",
-                "conflict"
+                "conflict",
+                "version"
             ]
         );
         assert_eq!(
@@ -1473,7 +1478,8 @@ mod tests {
                 "scope",
                 "game_id",
                 "sent",
-                "conflict"
+                "conflict",
+                "version"
             ]
         );
     }

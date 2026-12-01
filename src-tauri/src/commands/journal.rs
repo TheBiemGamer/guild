@@ -8,7 +8,7 @@ use tauri::{AppHandle, Manager};
 
 use super::lists::copy_keys;
 use super::{AppState, Res, blocking, open_db};
-use crate::cache::journal::{self, EntryFields, JournalView, ReviewFields, Seen, Writer};
+use crate::cache::journal::{self, EntryFields, JournalView, ReviewFields, Writer};
 use crate::gamejournal::writing::{self, KeepSide, Kind};
 use crate::library::Error;
 use crate::msg::Msg;
@@ -62,19 +62,11 @@ pub async fn save_journal_entry(
     app: AppHandle,
     key: String,
     id: Option<String>,
-    seen: Option<Seen>,
+    seen: Option<i64>,
     fields: EntryFields,
 ) -> Res<JournalView> {
     on_card(app, key, move |conn, keys, w| {
-        let edit = id.as_deref().map(|id| {
-            (
-                id,
-                seen.unwrap_or(Seen {
-                    edited_at: 0,
-                    revision: None,
-                }),
-            )
-        });
+        let edit = id.as_deref().map(|id| (id, seen.unwrap_or(-1)));
         journal::save_entry(conn, keys, edit, &fields, w).map(drop)
     })
     .await
@@ -87,7 +79,7 @@ pub async fn delete_journal_entry(
     app: AppHandle,
     key: String,
     id: String,
-    seen: Seen,
+    seen: i64,
 ) -> Res<JournalView> {
     on_card(app, key, move |conn, keys, w| {
         journal::delete_entry(conn, keys, (&id, seen), w)
@@ -102,19 +94,11 @@ pub async fn save_review(
     app: AppHandle,
     key: String,
     id: Option<String>,
-    seen: Option<Seen>,
+    seen: Option<i64>,
     fields: ReviewFields,
 ) -> Res<JournalView> {
     on_card(app, key, move |conn, keys, w| {
-        let edit = id.as_deref().map(|id| {
-            (
-                id,
-                seen.unwrap_or(Seen {
-                    edited_at: 0,
-                    revision: None,
-                }),
-            )
-        });
+        let edit = id.as_deref().map(|id| (id, seen.unwrap_or(-1)));
         journal::save_review(conn, keys, edit, &fields, w).map(drop)
     })
     .await
@@ -122,12 +106,7 @@ pub async fn save_review(
 
 #[tauri::command]
 #[specta::specta]
-pub async fn delete_review(
-    app: AppHandle,
-    key: String,
-    id: String,
-    seen: Seen,
-) -> Res<JournalView> {
+pub async fn delete_review(app: AppHandle, key: String, id: String, seen: i64) -> Res<JournalView> {
     on_card(app, key, move |conn, keys, w| {
         journal::delete_review(conn, keys, (&id, seen), w)
     })

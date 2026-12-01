@@ -162,18 +162,12 @@ fn w(now_ms: i64) -> journal::Writer<'static> {
     }
 }
 
-/// When the row was last edited, as the UI showed it.
-fn seen(conn: &Connection, id: &str) -> journal::Seen {
+/// The version of the row the UI showed.
+fn seen(conn: &Connection, id: &str) -> i64 {
     conn.query_row(
-        "SELECT edited_at, revision FROM journal_entries WHERE id = ?1
-        UNION SELECT edited_at, revision FROM reviews WHERE id = ?1",
+        "SELECT version FROM journal_entries WHERE id = ?1 UNION SELECT version FROM reviews WHERE id = ?1",
         [id],
-        |r| {
-            Ok(journal::Seen {
-                edited_at: r.get(0)?,
-                revision: r.get(1)?,
-            })
-        },
+        |r| r.get(0),
     )
     .unwrap()
 }
@@ -1064,4 +1058,24 @@ fn a_full_pull_takes_a_lower_revision_on_a_clean_row() {
     let v = t.view(&["steam-1"]);
     assert_eq!(v.entries[0].body, "restored");
     assert_eq!(t.local(Kind::Journal, ID).unwrap().revision, Some(2));
+}
+
+#[test]
+fn an_upload_acknowledgement_keeps_the_version_an_editor_opened_with() {
+    let t = setup();
+    let id = t.write(&["steam-1"], "first");
+    let shown = seen(&t.conn(), &id);
+    let mut answers = full("entries", json!([]));
+    answers.push(ok("entry", entry(&id, 1, "first", &["steam-1"])));
+    answers.extend(full("reviews", json!([])));
+    t.sync(vec![card(&["steam-1"])], answers);
+    assert_eq!(t.local(Kind::Journal, &id).unwrap().revision, Some(1));
+    journal::save_entry(
+        &t.conn(),
+        &strings(&["steam-1"]),
+        Some((&id, shown)),
+        &fields("second"),
+        w(NOW + 9),
+    )
+    .unwrap();
 }
